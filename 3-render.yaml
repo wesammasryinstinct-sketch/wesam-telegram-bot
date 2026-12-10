@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: wesam-bot
+    runtime: docker
+    plan: free
+    envVars:
+      - key: MODE
+        value: webhook
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true

@@ -1,0 +1,608 @@
+# -*- coding: utf-8 -*-
+"""
+Personal AI assistant as a Telegram bot (owner-only).
+Free stack: Gemini 3.5 Flash-Lite (text/image/audio/PDF) + Groq gpt-oss-120b fallback
++ Groq Whisper for voice notes + edge-tts (ar-EG) for Egyptian Arabic voice replies.
+"""
+import os, io, json, time, base64, sqlite3, asyncio, logging, secrets, subprocess, tempfile, threading
+import httpx
+from fastapi import FastAPI, Request, Response
+import uvicorn
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("bot")
+
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+OWNER_ID = os.environ.get("OWNER_ID", "").strip()
+SETUP_CODE = os.environ.get("SETUP_CODE", "").strip()
+MODE = os.environ.get("MODE", "webhook").strip().lower()
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip().rstrip("/")
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip() or secrets.token_urlsafe(24)
+PORT = int(os.environ.get("PORT", "8080"))
+DB_PATH = os.environ.get("DB_PATH", "/data/bot.db")
+MODEL_MAIN = os.environ.get("MODEL_MAIN", "gemini-3.5-flash-lite")
+MODEL_HEAVY = os.environ.get("MODEL_HEAVY", "gemini-3.8-flash")
+MODEL_GROQ = os.environ.get("MODEL_GROQ", "openai/gpt-oss-120b")
+MODEL_GROQ_VISION = os.environ.get("MODEL_GROQ_VISION", "qwen/qwen3.8-27b")
+VOICE_NAME = os.environ.get("VOICE", "ar-EG-ShakirNeural")
+MAX_HISTORY = 12
+
+SYSTEM = (
+    "انت «رفيق»، مساعد شخصي خاص لصاحبه وسام، مصري. "
+    "اتكلم بالمصري العامي بشكل طبيعي وقصير، من غير مقدمات ولا حشو. "
+    "لو السؤال محتاج معلومة حديثة أو رقم أو سعر أو خبر، استخدم البحث. "
+    "لو مش متأكد قول مش متأكد بدل ما تخترع. "
+    "لو المستخدم بعتلك صورة أو فويس أو PDF، اقراه كويس وجاوب على اللي هو عايزه. "
+    "ماتكتبش ماركداون تقيل، رسايلك بتتقري في تليجرام."
+)
+
+os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+_db_lock = threading.Lock()
+_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+_conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+_conn.commit()
+
+def kv_get(k, default=None):
+    with _db_lock:
+        row = _conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+    return row[0] if row else default
+
+def kv_set(k, v):
+    with _db_lock:
+        _conn.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+        _conn.commit()
+
+def history_get(chat_id):
+    try:
+        return json.loads(kv_get(f"hist:{chat_id}", "[]"))
+    except Exception:
+        return []
+
+def history_push(chat_id, role, text):
+    h = history_get(chat_id)
+    h.append({"role": role, "text": text[:4000]})
+    kv_set(f"hist:{chat_id}", json.dumps(h[-MAX_HISTORY:], ensure_ascii=False))
+
+def owner_id():
+    env = OWNER_ID
+    if env:
+        try:
+            return int(env)
+        except ValueError:
+            pass
+    v = kv_get("owner")
+    return int(v) if v else None
+
+def set_owner(uid):
+    kv_set("owner", uid)
+
+TG = f"https://api.telegram.org/bot{TOKEN}"
+TG_FILE = f"https://api.telegram.org/file/bot{TOKEN}"
+
+async def tg(method, **params):
+    async with httpx.AsyncClient(timeout=60) as c:
+        r = await c.post(f"{TG}/{method}", json=params)
+        if r.status_code != 200:
+            log.warning("tg %s failed %s %s", method, r.status_code, r.text[:300])
+        return r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+
+async def tg_upload(method, files, data):
+    async with httpx.AsyncClient(timeout=180) as c:
+        r = await c.post(f"{TG}/{method}", files=files, data=data)
+        if r.status_code != 200:
+            log.warning("tg %s failed %s %s", method, r.status_code, r.text[:300])
+        return r.json()
+
+async def tg_download(file_id):
+    info = await tg("getFile", file_id=file_id)
+    path = (info.get("result") or {}).get("file_path")
+    if not path:
+        return None
+    async with httpx.AsyncClient(timeout=180) as c:
+        r = await c.get(f"{TG_FILE}/{path}")
+        if r.status_code == 200:
+            return r.content
+    return None
+
+async def send_text(chat_id, text, reply_to=None):
+    text = text or "(فاضي)"
+    for chunk in [text[i:i+4000] for i in range(0, len(text), 4000)]:
+        await tg("sendMessage", chat_id=chat_id, text=chunk, reply_to_message_id=reply_to,
+                 disable_web_page_preview=True)
+        reply_to = None
+
+# ---------------- models ----------------
+
+async def gemini_generate(parts, model=MODEL_MAIN, use_search=True, timeout=180):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    headers = {"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}
+    body = {"contents": [{"role": "user", "parts": parts}],
+            "systemInstruction": {"parts": [{"text": SYSTEM}]},
+            "generationConfig": {"temperature": 0.7, "maxOutputTokens": 4096}}
+    if use_search:
+        body["tools"] = [{"google_search": {}}]
+    async with httpx.AsyncClient(timeout=timeout) as c:
+        for attempt in range(3):
+            r = await c.post(url, headers=headers, json=body)
+            if r.status_code == 200:
+                data = r.json()
+                cands = data.get("candidates") or []
+                if not cands:
+                    fb = (data.get("promptFeedback") or {}).get("blockReason")
+                    return None, f"blocked:{fb}"
+                out = []
+                for p in (cands[0].get("content") or {}).get("parts", []):
+                    if p.get("text"):
+                        out.append(p["text"])
+                return "".join(out).strip(), None
+            txt = r.text[:400]
+            if r.status_code == 429:
+                # free tier has no Search grounding quota: drop the tool and retry
+                if body.get("tools"):
+                    body.pop("tools", None)
+                    continue
+                return None, "quota"
+            if r.status_code == 400 and body.get("tools"):
+                body.pop("tools", None)          # retry without search grounding
+                continue
+            if r.status_code in (500, 503):
+                await asyncio.sleep(2 + attempt * 2)
+                continue
+            return None, f"http{r.status_code}:{txt}"
+    return None, "failed"
+
+
+async def ddg_search(query, limit=5):
+    """Free web search, no API key (Bing html endpoint; DuckDuckGo blocks this IP)."""
+    import re as _re
+    UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                     headers={"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}) as c:
+            r = await c.get("https://www.bing.com/search", params={"q": query})
+        html = r.text
+    except Exception as e:
+        log.warning("search failed: %s", e)
+        return []
+    import base64 as _b64
+    out, seen = [], set()
+    for m in _re.finditer(r'<h2[^>]*>\s*<a[^>]+href="(http[^"]+)"[^>]*>(.*?)</a>', html, _re.S):
+        url, title = m.group(1).replace("&amp;", "&"), _re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        if "bing.com/ck/a" in url:
+            mm = _re.search(r"[?&]u=a1([^&]+)", url)
+            if mm:
+                b = mm.group(1) + "=" * (-len(mm.group(1)) % 4)
+                try:
+                    url = _b64.urlsafe_b64decode(b).decode("utf-8", "ignore")
+                except Exception:
+                    url = ""
+        if not url or "bing.com" in url or not title or url in seen:
+            continue
+        seen.add(url)
+        tail = html[m.end():m.end() + 1200]
+        sn = _re.search(r'<p[^>]*>(.*?)</p>', tail, _re.S)
+        snippet = _re.sub(r"<[^>]+>", "", sn.group(1)).strip()[:300] if sn else ""
+        out.append([url, title, snippet])
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def tavily_search(query, limit=5):
+    key = os.environ.get("TAVILY_API_KEY", "").strip()
+    if not key:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post("https://api.tavily.com/search",
+                             json={"api_key": key, "query": query, "max_results": limit,
+                                   "search_depth": "basic", "include_answer": False})
+        data = r.json()
+        return [[x.get("url", ""), x.get("title", ""), (x.get("content") or "")[:300]]
+                for x in data.get("results", [])][:limit]
+    except Exception as e:
+        log.warning("tavily failed: %s", e)
+        return []
+
+
+async def web_answer(query):
+    res = await tavily_search(query) or await ddg_search(query)
+    if not res:
+        return None
+    block = "\n\n".join(f"[{i+1}] {t}\n{u}\n{s}" for i, (u, t, s) in enumerate(res))
+    prompt = (f"السؤال: {query}\n\nدي نتايج بحث من الويب:\n{block}\n\n"
+              "جاوب بالمصري في حدود اللي فوق، واذكر المصدر لو استخدمته.")
+    txt, err = await gemini_generate([{"text": prompt}], model=MODEL_MAIN, use_search=False)
+    if txt:
+        return txt
+    if GROQ_KEY:
+        txt, _ = await groq_chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}])
+        return txt
+    return None
+
+
+async def groq_chat(messages, model=MODEL_GROQ, timeout=120):
+    if not GROQ_KEY:
+        return None, "no_groq_key"
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
+    body = {"model": model, "messages": messages, "temperature": 0.7, "max_tokens": 3000}
+    async with httpx.AsyncClient(timeout=timeout) as c:
+        r = await c.post(url, headers=headers, json=body)
+        if r.status_code == 200:
+            d = r.json()
+            return (d["choices"][0]["message"]["content"] or "").strip(), None
+        if r.status_code == 429:
+            return None, "quota"
+        return None, f"http{r.status_code}:{r.text[:300]}"
+
+
+async def groq_transcribe(audio_bytes, filename="voice.ogg"):
+    if not GROQ_KEY:
+        return None, "no_groq_key"
+    url = "https://api.groq.com/openai/v1/audio/transcriptions"
+    headers = {"Authorization": f"Bearer {GROQ_KEY}"}
+    files = {"file": (filename, audio_bytes, "audio/ogg")}
+    data = {"model": "whisper-large-v3", "language": "ar", "response_format": "text"}
+    async with httpx.AsyncClient(timeout=180) as c:
+        r = await c.post(url, headers=headers, files=files, data=data)
+        if r.status_code == 200:
+            return r.text.strip(), None
+        if r.status_code == 429:
+            return None, "quota"
+        return None, f"http{r.status_code}:{r.text[:300]}"
+
+
+def history_block(chat_id):
+    h = history_get(chat_id)
+    if not h:
+        return None
+    lines = []
+    for m in h:
+        who = "وسام" if m["role"] == "user" else "رفيق"
+        lines.append(f"{who}: {m['text']}")
+    return "آخر الكلام بينكم:\n" + "\n".join(lines) + "\n\n"
+
+
+async def think(chat_id, parts, has_media=False, heavy=False):
+    """Route to the best free model. Returns (text, error)."""
+    hist = history_block(chat_id)
+    if hist:
+        parts = [{"text": hist}] + parts
+    order = []
+    if heavy or has_media:
+        order = [("gemini", MODEL_MAIN), ("gemini", MODEL_HEAVY)]
+        if GROQ_KEY:
+            order.append(("groq", MODEL_GROQ))
+    else:
+        if GROQ_KEY:
+            order.append(("groq", MODEL_GROQ))
+        order += [("gemini", MODEL_MAIN), ("gemini", MODEL_HEAVY)]
+    last_err = "failed"
+    for prov, model in order:
+        if prov == "gemini":
+            if not GEMINI_KEY:
+                continue
+            txt, err = await gemini_generate(parts, model=model)
+            if txt:
+                return txt, None
+            last_err = err or "failed"
+            if err and err.startswith("blocked"):
+                return None, err
+            continue
+        if prov == "groq":
+            # flatten parts to text (+ images for the vision model)
+            content = []
+            for p in parts:
+                if "text" in p:
+                    content.append({"type": "text", "text": p["text"]})
+                elif "inline_data" in p and str(p["inline_data"].get("mime_type", "")).startswith("image/"):
+                    content.append({"type": "image_url", "image_url": {
+                        "url": "data:%s;base64,%s" % (p["inline_data"]["mime_type"], p["inline_data"]["data"])}})
+            if any(c.get("type") == "image_url" for c in content):
+                if len([c for c in content if c.get("type") == "image_url"]) > 3:
+                    content = [c for c in content if c.get("type") != "image_url"][:1] + [c for c in content if c.get("type") == "image_url"][:3]
+                txt, err = await groq_chat([{"role": "system", "content": SYSTEM},
+                                            {"role": "user", "content": content}], model=MODEL_GROQ_VISION)
+            else:
+                flat = "\n\n".join(c.get("text", "") for c in content if c.get("type") == "text")
+                txt, err = await groq_chat([{"role": "system", "content": SYSTEM},
+                                            {"role": "user", "content": flat}])
+            if txt:
+                return txt, None
+            last_err = err or "failed"
+    return None, last_err
+
+
+# ---------------- voice out ----------------
+
+async def tts_ogg(text, voice=VOICE_NAME):
+    """Egyptian Arabic speech -> ogg/opus bytes for Telegram voice notes."""
+    tmp = tempfile.mkdtemp()
+    mp3 = os.path.join(tmp, "out.mp3")
+    ogg = os.path.join(tmp, "out.ogg")
+    import edge_tts
+    clean = text[:1200]
+    for attempt in range(4):
+        v = voice if attempt < 3 else ("ar-EG-SalmaNeural" if voice != "ar-EG-SalmaNeural" else "ar-EG-ShakirNeural")
+        try:
+            await edge_tts.Communicate(clean, v).save(mp3)
+            subprocess.run(["ffmpeg", "-y", "-i", mp3, "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", ogg],
+                           check=True, capture_output=True, timeout=90)
+            with open(ogg, "rb") as f:
+                return f.read()
+        except Exception as e:
+            log.warning("tts attempt %s failed: %s", attempt + 1, e)
+            await asyncio.sleep(1.5 * (attempt + 1))
+    return None
+
+
+async def send_voice(chat_id, text, reply_to=None):
+    data = await tts_ogg(text)
+    if not data:
+        return False
+    files = {"voice": ("reply.ogg", data, "audio/ogg")}
+    payload = {"chat_id": str(chat_id)}
+    if reply_to:
+        payload["reply_to_message_id"] = str(reply_to)
+    res = await tg_upload("sendVoice", files, payload)
+    return bool(res.get("ok"))
+
+# ---------------- handlers ----------------
+
+HELP = """أنا رفيق، مساعدك الشخصي. ابعتلي أي حاجة:
+
+• كلام عادي: سؤال، ترجمة، كتابة، كود، تلخيص
+• فويس: بسمعه وأرد عليك (وبصوت لو عايز)
+• صورة: بقراها وأقولك فيها إيه
+• PDF أو ملف: بقراه وألخصه
+• /search كلمة: بحث في الويب
+• /voice on أو off: الرد الصوتي
+• /clear: نبدأ من جديد
+• /stats: استهلاك اليوم"""
+
+def today_key():
+    return "used:" + time.strftime("%Y-%m-%d")
+
+def bump_usage():
+    k = today_key()
+    kv_set(k, int(kv_get(k, "0")) + 1)
+
+async def handle_command(chat_id, uid, text):
+    cmd, _, arg = text.partition(" ")
+    cmd = cmd.split("@")[0].lower()
+    arg = arg.strip()
+    if cmd == "/start":
+        await send_text(chat_id, "أهلاً وسام 👋\n" + HELP)
+        return True
+    if cmd == "/help":
+        await send_text(chat_id, HELP)
+        return True
+    if cmd == "/clear":
+        kv_set(f"hist:{chat_id}", "[]")
+        await send_text(chat_id, "مسحت الكلام القديم. نبدأ من جديد.")
+        return True
+    if cmd == "/stats":
+        await send_text(chat_id, f"طلبات النهاردة: {kv_get(today_key(), '0')}\nالموديل الأساسي: {MODEL_MAIN}\nالاحتياطي: {MODEL_GROQ if GROQ_KEY else 'مش متظبط'}")
+        return True
+    if cmd == "/voice":
+        v = arg.lower()
+        if v in ("on", "off"):
+            kv_set(f"voice:{chat_id}", "1" if v == "on" else "0")
+            await send_text(chat_id, "الرد الصوتي شغال." if v == "on" else "الرد الصوتي مقفول.")
+        else:
+            await send_text(chat_id, "اكتب /voice on أو /voice off")
+        return True
+    return False
+
+
+async def handle_update(update):
+    msg = update.get("message") or update.get("edited_message") or {}
+    if not msg:
+        return
+    chat = msg.get("chat") or {}
+    chat_id = chat.get("id")
+    frm = msg.get("from") or {}
+    uid = frm.get("id")
+    text = (msg.get("text") or "").strip()
+
+    # /id works for anyone, before claiming
+    if text.split("@")[0] == "/id":
+        await send_text(chat_id, f"Telegram id: {uid}\nChat id: {chat_id}")
+        return
+
+    oid = owner_id()
+    if oid is None:
+        if SETUP_CODE and not text.startswith("/claim"):
+            await send_text(chat_id, "البوت مقفول. ابعت /claim <الكود>.")
+            return
+        if SETUP_CODE:
+            code = text.partition(" ")[2].strip()
+            if code != SETUP_CODE:
+                await send_text(chat_id, "الكود غلط.")
+                return
+        set_owner(uid)
+        log.info("owner claimed: %s", uid)
+        await send_text(chat_id, "تم. البوت بقى خاص بيك انت بس.\n\n" + HELP)
+        return
+
+    if uid != oid:
+        await send_text(chat_id, "البوت ده خاص. مش متاح للاستخدام.")
+        return
+
+    if text.startswith("/"):
+        if text.startswith("/search"):
+            q = text.partition(" ")[2].strip()
+            if not q:
+                await send_text(chat_id, "اكتب: /search كلمة")
+                return
+            txt = await web_answer(q)
+            bump_usage()
+            await send_text(chat_id, txt or "مش عارف أبحث دلوقتي، جرب تاني.")
+            return
+        if await handle_command(chat_id, uid, text):
+            return
+        await send_text(chat_id, "مش فاهم الأمر ده. /help")
+        return
+
+    voice_on = kv_get(f"voice:{chat_id}", "1") == "1"
+    was_voice = bool(msg.get("voice") or msg.get("audio"))
+    parts, has_media, note = [], False, ""
+
+    try:
+        if was_voice:
+            fid = (msg.get("voice") or msg.get("audio"))["file_id"]
+            audio = await tg_download(fid)
+            if audio:
+                tr, err = await groq_transcribe(audio, "voice.ogg")
+                if tr:
+                    parts.append({"text": f"(رسالة صوتية من وسام، نصها: {tr})\n" + (text or "")})
+                    note = tr
+                else:
+                    parts.append({"text": (text + "\n\n" if text else "") + "(رسالة صوتية)"})
+                    parts.append({"inline_data": {"mime_type": "audio/ogg", "data": base64.b64encode(audio).decode()}})
+                    has_media = True
+        if msg.get("photo"):
+            fid = msg["photo"][-1]["file_id"]
+            img = await tg_download(fid)
+            if img:
+                parts.append({"text": text or "شوف الصورة دي وقولي فيها إيه."})
+                parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(img).decode()}})
+                has_media = True
+        elif msg.get("video"):
+            vid = msg["video"]
+            if (vid.get("file_size") or 0) < 15_000_000:
+                data = await tg_download(vid["file_id"])
+                if data:
+                    parts.append({"text": text or "شوف الفيديو ده وقولي فيه إيه."})
+                    parts.append({"inline_data": {"mime_type": vid.get("mime_type", "video/mp4"),
+                                                  "data": base64.b64encode(data).decode()}})
+                    has_media = True
+            else:
+                await send_text(chat_id, "الفيديو كبير عليّا. ابعته أقصر من ١٥ ميجا.")
+                return
+        if msg.get("document"):
+            doc = msg["document"]
+            mime = doc.get("mime_type") or ""
+            size = doc.get("file_size") or 0
+            data = await tg_download(doc["file_id"]) if size < 40_000_000 else None
+            if data and (mime == "application/pdf" or doc.get("file_name", "").lower().endswith(".pdf")):
+                if size < 15_000_000:
+                    parts.append({"text": text or "اقرا الملف ده ولخصه."})
+                    parts.append({"inline_data": {"mime_type": "application/pdf",
+                                                  "data": base64.b64encode(data).decode()}})
+                    has_media = True
+                else:
+                    try:
+                        from pypdf import PdfReader
+                        rd = PdfReader(io.BytesIO(data))
+                        txt = "\n".join((p.extract_text() or "") for p in rd.pages)[:120000]
+                        parts.append({"text": (text or "لخص الملف ده.") + "\n\n" + txt})
+                    except Exception:
+                        await send_text(chat_id, "الملف كبير ومش عارف أقراه. ابعته أصغر.")
+                        return
+            elif data:
+                try:
+                    txt = data.decode("utf-8", "ignore")[:120000]
+                except Exception:
+                    txt = ""
+                if txt.strip():
+                    parts.append({"text": (text or "لخص الملف ده.") + "\n\n" + txt})
+                else:
+                    await send_text(chat_id, "النوع ده من الملفات مش مدعوم. ابعت PDF أو صورة أو نص.")
+                    return
+    except Exception as e:
+        log.exception("media handling failed")
+        await send_text(chat_id, f"حصلت مشكلة في الملف: {e}")
+        return
+
+    if not parts:
+        if not text:
+            return
+        parts = [{"text": text}]
+
+    await tg("sendChatAction", chat_id=chat_id, action="typing")
+    txt, err = await think(chat_id, parts, has_media=has_media)
+    bump_usage()
+
+    if not txt:
+        if err == "quota":
+            await send_text(chat_id, "خلصت حصة الموديل المجاني النهاردة. جرب تاني بعد نص الليل بتوقيت كاليفورنيا، أو استعمل /search بكرة.")
+        else:
+            await send_text(chat_id, f"حصلت مشكلة: {err}")
+        return
+
+    history_push(chat_id, "user", text or note or "[ميديا]")
+    history_push(chat_id, "assistant", txt)
+    await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+    if voice_on or was_voice:
+        await send_voice(chat_id, txt, reply_to=msg.get("message_id"))
+
+# ---------------- app ----------------
+
+app = FastAPI()
+_seen = set()
+
+@app.get("/")
+async def health():
+    return {"ok": True, "owner": owner_id() is not None, "mode": MODE}
+
+@app.post("/webhook/{secret}")
+async def webhook(secret: str, request: Request):
+    if secret != WEBHOOK_SECRET:
+        return Response(status_code=403)
+    header = request.headers.get("x-telegram-bot-api-secret-token")
+    if header and header != WEBHOOK_SECRET:
+        return Response(status_code=403)
+    update = await request.json()
+    uid = update.get("update_id")
+    if uid in _seen:
+        return {"ok": True}
+    _seen.add(uid)
+    if len(_seen) > 500:
+        _seen.clear()
+    asyncio.create_task(handle_update(update))
+    return {"ok": True}
+
+async def set_webhook():
+    url = f"{WEBHOOK_URL}/webhook/{WEBHOOK_SECRET}"
+    res = await tg("setWebhook", url=url, secret_token=WEBHOOK_SECRET,
+                   allowed_updates=["message", "edited_message"], drop_pending_updates=True)
+    log.info("setWebhook -> %s", res)
+
+async def poll_loop():
+    offset = None
+    log.info("polling mode")
+    while True:
+        try:
+            params = {"timeout": 30, "allowed_updates": json.dumps(["message", "edited_message"])}
+            if offset:
+                params["offset"] = offset
+            res = await tg("getUpdates", **params)
+            for upd in res.get("result", []):
+                offset = upd["update_id"] + 1
+                asyncio.create_task(handle_update(upd))
+        except Exception as e:
+            log.warning("poll error: %s", e)
+            await asyncio.sleep(3)
+
+@app.on_event("startup")
+async def on_start():
+    if not TOKEN:
+        log.error("TELEGRAM_BOT_TOKEN missing")
+        return
+    if MODE == "polling":
+        asyncio.create_task(poll_loop())
+    elif WEBHOOK_URL:
+        await set_webhook()
+    else:
+        log.error("webhook mode but WEBHOOK_URL missing -> switching to polling")
+        asyncio.create_task(poll_loop())
+
+if __name__ == "__main__":
+    if MODE == "polling":
+        asyncio.run(poll_loop())
+    else:
+        uvicorn.run(app, host="0.0.0.0", port=PORT)
