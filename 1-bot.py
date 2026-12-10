@@ -4,7 +4,7 @@ Personal AI assistant as a Telegram bot (owner-only).
 Free stack: Gemini 3.5 Flash-Lite (text/image/audio/PDF) + Groq gpt-oss-120b fallback
 + Groq Whisper for voice notes + edge-tts (ar-EG) for Egyptian Arabic voice replies.
 """
-import os, io, json, time, base64, sqlite3, asyncio, logging, secrets, subprocess, tempfile, threading
+import os, io, re, json, time, base64, sqlite3, asyncio, logging, secrets, subprocess, tempfile, threading
 import httpx
 from fastapi import FastAPI, Request, Response
 import uvicorn
@@ -28,9 +28,10 @@ MODEL_GROQ = os.environ.get("MODEL_GROQ", "openai/gpt-oss-120b")
 MODEL_GROQ_VISION = os.environ.get("MODEL_GROQ_VISION", "qwen/qwen3.8-27b")
 VOICE_NAME = os.environ.get("VOICE", "ar-EG-ShakirNeural")
 MAX_HISTORY = 12
+REDIS_URL = os.environ.get("REDIS_URL", "").strip()
 
 SYSTEM = (
-    "انت «مورا»، مساعد شخصي خاص لصاحبه وسام، مصري. "
+    "انت «مورا»، مساعد شخصي خاص بصاحبه، مصري. "
     "اتكلم بالمصري العامي بشكل طبيعي وقصير، من غير مقدمات ولا حشو. "
     "لو السؤال محتاج معلومة حديثة أو رقم أو سعر أو خبر، استخدم البحث. "
     "لو مش متأكد قول مش متأكد بدل ما تخترع. "
@@ -44,12 +45,37 @@ _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 _conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
 _conn.commit()
 
+# Memory store: Render Key Value (Redis) when REDIS_URL is set, so memory survives restarts.
+_redis = None
+if REDIS_URL:
+    try:
+        import redis as _redislib
+        _redis = _redislib.from_url(REDIS_URL, decode_responses=True,
+                                    socket_timeout=5, socket_connect_timeout=5)
+        _redis.ping()
+        log.info("kv backend: redis")
+    except Exception as _e:
+        log.warning("redis unavailable (%s) -> sqlite fallback", _e)
+        _redis = None
+
 def kv_get(k, default=None):
+    if _redis is not None:
+        try:
+            v = _redis.get(k)
+            return v if v is not None else default
+        except Exception as e:
+            log.warning("redis get failed: %s", e)
     with _db_lock:
         row = _conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
     return row[0] if row else default
 
 def kv_set(k, v):
+    if _redis is not None:
+        try:
+            _redis.set(k, str(v))
+            return
+        except Exception as e:
+            log.warning("redis set failed: %s", e)
     with _db_lock:
         _conn.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
         _conn.commit()
@@ -229,6 +255,8 @@ async def groq_chat(messages, model=MODEL_GROQ, timeout=120):
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
     body = {"model": model, "messages": messages, "temperature": 0.7, "max_tokens": 3000}
+    if "gpt-oss" in model:
+        body["reasoning_effort"] = "low"
     async with httpx.AsyncClient(timeout=timeout) as c:
         r = await c.post(url, headers=headers, json=body)
         if r.status_code == 200:
@@ -261,7 +289,7 @@ def history_block(chat_id):
         return None
     lines = []
     for m in h:
-        who = "وسام" if m["role"] == "user" else "مورا"
+        who = "صاحبه" if m["role"] == "user" else "مورا"
         lines.append(f"{who}: {m['text']}")
     return "آخر الكلام بينكم:\n" + "\n".join(lines) + "\n\n"
 
@@ -391,6 +419,142 @@ async def send_voice(chat_id, text, reply_to=None):
     res = await tg_upload("sendVoice", files, payload)
     return bool(res.get("ok"))
 
+# ---------------- links, youtube, reminders ----------------
+
+URL_RE = re.compile(r"https?://[^\s<>\"'\u0600-\u06FF]+")
+
+async def fetch_page_text(url, limit=7000):
+    """Readable text from a web page."""
+    import html as _h
+    try:
+        async with httpx.AsyncClient(timeout=25, follow_redirects=True,
+                                     headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
+                                              "Accept-Language": "ar,en;q=0.8"}) as c:
+            r = await c.get(url)
+        html = r.text
+    except Exception as e:
+        log.warning("page fetch failed: %s", e)
+        return None
+    t = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
+    title = _h.unescape(re.sub(r"\s+", " ", t.group(1))).strip() if t else ""
+    body = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", html)
+    body = re.sub(r"(?is)<br\s*/?>", "\n", body)
+    body = re.sub(r"(?is)</(p|div|li|h[1-6]|tr)>", "\n", body)
+    body = re.sub(r"(?s)<[^>]+>", " ", body)
+    body = _h.unescape(body)
+    body = re.sub(r"[ \t\r]+", " ", body)
+    body = re.sub(r"\n\s*\n+", "\n", body).strip()
+    out = (title + "\n" + body).strip()
+    return out[:limit] if out else None
+
+async def youtube_text(url, limit=9000):
+    """Title + transcript (if captions exist) for a YouTube link."""
+    import html as _h
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", url)
+    if not m:
+        return None
+    vid = m.group(1)
+    page = None
+    try:
+        async with httpx.AsyncClient(timeout=25, follow_redirects=True,
+                                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+                                              "Accept-Language": "ar,en;q=0.8"}) as c:
+            r = await c.get(f"https://www.youtube.com/watch?v={vid}&hl=ar")
+        page = r.text
+    except Exception as e:
+        log.warning("yt page failed: %s", e)
+        return None
+    title = ""
+    tm = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+    if tm:
+        title = _h.unescape(re.sub(r"\s+", " ", tm.group(1))).strip()
+    desc = ""
+    dm = re.search(r'"shortDescription":"(.*?)","', page, re.S)
+    if dm:
+        try:
+            desc = json.loads('"' + dm.group(1) + '"')
+        except Exception:
+            desc = dm.group(1)
+    transcript = ""
+    cm = re.search(r'"captionTracks":(\[.*?\])', page)
+    if cm:
+        try:
+            tracks = json.loads(cm.group(1))
+            tracks.sort(key=lambda t: 0 if str(t.get("languageCode", "")).startswith("ar") else 1)
+            base = tracks[0].get("baseUrl") if tracks else None
+            if base:
+                async with httpx.AsyncClient(timeout=25, follow_redirects=True) as c:
+                    r2 = await c.get(base)
+                pieces = re.findall(r"<text[^>]*>(.*?)</text>", r2.text, re.S)
+                transcript = re.sub(r"\s+", " ", _h.unescape(" ".join(pieces))).strip()
+        except Exception as e:
+            log.warning("yt captions failed: %s", e)
+    out = "\n".join(x for x in [title, desc, transcript] if x).strip()
+    return out[:limit] if out else None
+
+REMIND_KEY = "reminders"
+
+def reminders_get():
+    try:
+        return json.loads(kv_get(REMIND_KEY, "[]"))
+    except Exception:
+        return []
+
+def reminders_set(lst):
+    kv_set(REMIND_KEY, json.dumps(lst, ensure_ascii=False))
+
+def parse_when(s):
+    """'10m' / '2h' / '10 دقايق' / 'نص ساعة' -> seconds (or None)."""
+    s = (s or "").strip().lower()
+    if not s:
+        return None
+    m = re.match(r"^(\d+)\s*(m|min|mins|minute|minutes)$", s)
+    if m:
+        return int(m.group(1)) * 60
+    m = re.match(r"^(\d+)\s*(h|hr|hrs|hour|hours)$", s)
+    if m:
+        return int(m.group(1)) * 3600
+    m = re.match(r"^(\d+)$", s)
+    if m:
+        return int(m.group(1)) * 60
+    if "نص ساعة" in s or "نص ساعه" in s:
+        return 1800
+    if "ساعتين" in s:
+        return 7200
+    m = re.search(r"(\d+)\s*(ثانية|ثانيه|ثواني)", s)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)\s*(دقيقة|دقيقه|دقائق|دقايق)", s)
+    if m:
+        return int(m.group(1)) * 60
+    m = re.search(r"(\d+)\s*(ساعة|ساعه|ساعات)", s)
+    if m:
+        return int(m.group(1)) * 3600
+    return None
+
+def human_delay(secs):
+    if secs < 90:
+        return f"{secs} ثانية"
+    if secs < 3600:
+        return f"{round(secs/60)} دقيقة"
+    return f"{round(secs/3600, 1)} ساعة"
+
+async def reminder_loop():
+    while True:
+        try:
+            now = time.time()
+            lst = reminders_get()
+            due = [r for r in lst if float(r.get("at", 0)) <= now]
+            if due:
+                reminders_set([r for r in lst if float(r.get("at", 0)) > now])
+                oid = owner_id()
+                for r in due:
+                    if oid:
+                        await send_text(int(oid), "⏰ تذكير: " + r.get("text", ""))
+        except Exception as e:
+            log.warning("reminder loop: %s", e)
+        await asyncio.sleep(20)
+
 # ---------------- handlers ----------------
 
 HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاجة:
@@ -400,6 +564,7 @@ HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاج�
 • صورة: بقراها وأقولك فيها إيه
 • PDF أو ملف: بقراه وألخصه
 • /search كلمة: بحث في الويب
+• /remind 10m حاجة: أفكرك بعد شوية
 • /voice on أو off: الرد الصوتي
 • /clear: نبدأ من جديد
 • /stats: استهلاك اليوم"""
@@ -416,7 +581,7 @@ async def handle_command(chat_id, uid, text):
     cmd = cmd.split("@")[0].lower()
     arg = arg.strip()
     if cmd == "/start":
-        await send_text(chat_id, "أهلاً وسام 👋\n" + HELP)
+        await send_text(chat_id, "أهلاً 👋\n" + HELP)
         return True
     if cmd == "/help":
         await send_text(chat_id, HELP)
@@ -483,10 +648,35 @@ async def handle_update(update):
             bump_usage()
             await send_text(chat_id, txt or "مش عارف أبحث دلوقتي، جرب تاني.")
             return
+        if text.startswith("/remind"):
+            arg = text.partition(" ")[2].strip()
+            w, _, what = arg.partition(" ")
+            secs = parse_when(w)
+            if not secs or not what.strip():
+                await send_text(chat_id, "اكتب: /remind 10m اشرب ميه — أو قولي: فكرني بعد 10 دقايق أشرب ميه")
+                return
+            lst = reminders_get()
+            lst.append({"at": time.time() + secs, "text": what.strip()})
+            reminders_set(lst)
+            await send_text(chat_id, f"تمام، هفكرك بعد {human_delay(secs)}.")
+            return
         if await handle_command(chat_id, uid, text):
             return
         await send_text(chat_id, "مش فاهم الأمر ده. /help")
         return
+
+    if text.startswith("فكرني") or text.startswith("ذكرني"):
+        secs = parse_when(text)
+        if secs:
+            what = re.sub(r"^(فكرني|ذكرني)\s*", "", text)
+            what = re.sub(r"(بعد\s*)?(\d+\s*(دقيقة|دقيقه|دقائق|دقايق|ساعة|ساعه|ساعات|ثانية|ثانيه|ثواني)|نص\s*ساعة|نص\s*ساعه|ساعتين)", "", what).strip()
+            what = re.sub(r"^بعد\s*", "", what).strip(" .،")
+            if what:
+                lst = reminders_get()
+                lst.append({"at": time.time() + secs, "text": what})
+                reminders_set(lst)
+                await send_text(chat_id, f"تمام، هفكرك بعد {human_delay(secs)}.")
+                return
 
     voice_on = kv_get(f"voice:{chat_id}", "1") == "1"
     was_voice = bool(msg.get("voice") or msg.get("audio"))
@@ -499,7 +689,7 @@ async def handle_update(update):
             if audio:
                 tr, err = await groq_transcribe(audio, "voice.ogg")
                 if tr:
-                    parts.append({"text": f"(رسالة صوتية من وسام، نصها: {tr})\n" + (text or "")})
+                    parts.append({"text": f"(رسالة صوتية، نصها: {tr})\n" + (text or "")})
                     note = tr
                 else:
                     parts.append({"text": (text + "\n\n" if text else "") + "(رسالة صوتية)"})
@@ -558,6 +748,17 @@ async def handle_update(update):
         log.exception("media handling failed")
         await send_text(chat_id, f"حصلت مشكلة في الملف: {e}")
         return
+
+    if not parts and not has_media and text:
+        urls = URL_RE.findall(text)
+        if urls:
+            u = urls[0]
+            await tg("sendChatAction", chat_id=chat_id, action="typing")
+            content = await youtube_text(u) if ("youtube.com" in u or "youtu.be" in u) else await fetch_page_text(u)
+            if content:
+                parts.append({"text": f"(محتوى اللينك {u}:\n{content}\n)\n\nطلب صاحبه: {text}\nلخص أو جاوب من المحتوى ده."})
+            else:
+                parts.append({"text": f"{text}\n\n(مقدرتش أقرا اللينك {u}، قول له كده لو محتاج.)"})
 
     if not parts:
         if not text:
@@ -634,6 +835,7 @@ async def on_start():
     if not TOKEN:
         log.error("TELEGRAM_BOT_TOKEN missing")
         return
+    asyncio.create_task(reminder_loop())
     if MODE == "polling":
         asyncio.create_task(poll_loop())
     elif WEBHOOK_URL:
