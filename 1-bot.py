@@ -30,7 +30,7 @@ VOICE_NAME = os.environ.get("VOICE", "ar-EG-ShakirNeural")
 MAX_HISTORY = 12
 
 SYSTEM = (
-    "انت «رفيق»، مساعد شخصي خاص لصاحبه وسام، مصري. "
+    "انت «مورا»، مساعد شخصي خاص لصاحبه وسام، مصري. "
     "اتكلم بالمصري العامي بشكل طبيعي وقصير، من غير مقدمات ولا حشو. "
     "لو السؤال محتاج معلومة حديثة أو رقم أو سعر أو خبر، استخدم البحث. "
     "لو مش متأكد قول مش متأكد بدل ما تخترع. "
@@ -261,7 +261,7 @@ def history_block(chat_id):
         return None
     lines = []
     for m in h:
-        who = "وسام" if m["role"] == "user" else "رفيق"
+        who = "وسام" if m["role"] == "user" else "مورا"
         lines.append(f"{who}: {m['text']}")
     return "آخر الكلام بينكم:\n" + "\n".join(lines) + "\n\n"
 
@@ -318,8 +318,49 @@ async def think(chat_id, parts, has_media=False, heavy=False):
 
 # ---------------- voice out ----------------
 
+async def gemini_tts(text, voice=None):
+    """Gemini TTS (free tier on his own key) -> ogg/opus bytes."""
+    if not GEMINI_KEY:
+        return None
+    voice = voice or os.environ.get("GEMINI_VOICE", "Kore")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{os.environ.get('TTS_MODEL', 'gemini-2.5-flash-preview-tts')}:generateContent"
+    body = {"contents": [{"parts": [{"text": text[:1200]}]}],
+            "generationConfig": {"responseModalities": ["AUDIO"],
+                                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}}
+    try:
+        async with httpx.AsyncClient(timeout=90) as c:
+            r = await c.post(url, headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}, json=body)
+        if r.status_code != 200:
+            log.warning("gemini tts http %s %s", r.status_code, r.text[:150])
+            return None
+        pcm = None
+        for part in (r.json().get("candidates") or [{}])[0].get("content", {}).get("parts", []):
+            inline = part.get("inlineData") or part.get("inline_data")
+            if inline and inline.get("data"):
+                pcm = base64.b64decode(inline["data"])
+                break
+        if not pcm:
+            return None
+        tmp = tempfile.mkdtemp()
+        wav, ogg = os.path.join(tmp, "a.wav"), os.path.join(tmp, "a.ogg")
+        import wave as _w
+        with _w.open(wav, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000); w.writeframes(pcm)
+        subprocess.run(["ffmpeg", "-y", "-i", wav, "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", ogg],
+                       check=True, capture_output=True, timeout=90)
+        with open(ogg, "rb") as f:
+            return f.read()
+    except Exception as e:
+        log.warning("gemini tts failed: %s", e)
+        return None
+
+
 async def tts_ogg(text, voice=VOICE_NAME):
-    """Egyptian Arabic speech -> ogg/opus bytes for Telegram voice notes."""
+    """Arabic speech -> ogg/opus. edge-tts (Egyptian ar-EG) by default; Gemini TTS if VOICE_ENGINE=gemini."""
+    if os.environ.get("VOICE_ENGINE", "edge").strip().lower() == "gemini":
+        data = await gemini_tts(text)
+        if data:
+            return data
     tmp = tempfile.mkdtemp()
     mp3 = os.path.join(tmp, "out.mp3")
     ogg = os.path.join(tmp, "out.ogg")
@@ -352,7 +393,7 @@ async def send_voice(chat_id, text, reply_to=None):
 
 # ---------------- handlers ----------------
 
-HELP = """أنا رفيق، مساعدك الشخصي. ابعتلي أي حاجة:
+HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاجة:
 
 • كلام عادي: سؤال، ترجمة، كتابة، كود، تلخيص
 • فويس: بسمعه وأرد عليك (وبصوت لو عايز)
