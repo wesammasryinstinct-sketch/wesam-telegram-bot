@@ -811,7 +811,7 @@ async def webhook(secret: str, request: Request):
 async def set_webhook():
     url = f"{WEBHOOK_URL}/webhook/{WEBHOOK_SECRET}"
     res = await tg("setWebhook", url=url, secret_token=WEBHOOK_SECRET,
-                   allowed_updates=["message", "edited_message"], drop_pending_updates=True)
+                   allowed_updates=["message", "edited_message"], drop_pending_updates=False)
     log.info("setWebhook -> %s", res)
 
 async def poll_loop():
