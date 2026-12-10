@@ -3,3 +3,4 @@ uvicorn[standard]==0.34.0
 httpx==0.28.1
 edge-tts==7.0.0
 pypdf==5.1.0
+redis==5.2.1
