@@ -4,7 +4,7 @@ Personal AI assistant as a Telegram bot (owner-only).
 Free stack: Gemini 3.5 Flash-Lite (text/image/audio/PDF) + Groq gpt-oss-120b fallback
 + Groq Whisper for voice notes + edge-tts (ar-EG) for Egyptian Arabic voice replies.
 """
-import os, io, re, json, time, base64, sqlite3, asyncio, logging, secrets, subprocess, tempfile, threading
+import os, io, re, json, time, base64, hashlib, sqlite3, asyncio, logging, secrets, subprocess, tempfile, threading, urllib.parse
 import httpx
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -643,6 +643,141 @@ async def brief_loop():
             log.warning("brief loop: %s", e)
         await asyncio.sleep(60)
 
+# ---------------- images, style, files ----------------
+
+async def gemini_image(prompt):
+    """Free image generation through Gemini's image model (his own free key)."""
+    if not GEMINI_KEY:
+        return None
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
+    body = {"contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["IMAGE"]}}
+    try:
+        async with httpx.AsyncClient(timeout=120) as c:
+            r = await c.post(url, headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}, json=body)
+        if r.status_code != 200:
+            log.warning("gemini image http %s %s", r.status_code, r.text[:150])
+            return None
+        for part in (r.json().get("candidates") or [{}])[0].get("content", {}).get("parts", []):
+            inline = part.get("inlineData") or part.get("inline_data")
+            if inline and inline.get("data"):
+                return base64.b64decode(inline["data"]), inline.get("mimeType", "image/png")
+    except Exception as e:
+        log.warning("gemini image failed: %s", e)
+    return None
+
+async def pollinations_image(prompt):
+    """Free fallback image generator, no key needed."""
+    try:
+        url = "https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt[:900]) + "?width=1024&height=1024&nologo=true&safe=true"
+        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as c:
+            r = await c.get(url)
+        if r.status_code == 200 and len(r.content) > 5000:
+            return r.content, "image/jpeg"
+    except Exception as e:
+        log.warning("pollinations failed: %s", e)
+    return None
+
+async def send_photo(chat_id, data, mime="image/png", caption=None):
+    ext = "png" if "png" in mime else "jpg"
+    files = {"photo": (f"img.{ext}", data, mime)}
+    payload = {"chat_id": str(chat_id)}
+    if caption:
+        payload["caption"] = caption[:900]
+    return await tg_upload("sendPhoto", files, payload)
+
+async def make_image(chat_id, prompt):
+    await tg("sendChatAction", chat_id=chat_id, action="upload_photo")
+    got = await gemini_image(prompt)
+    if not got:
+        got = await pollinations_image(prompt)
+    if not got:
+        await send_text(chat_id, "مقدرتش أعمل الصورة دلوقتي. جرب تاني بعد شوية أو وصف تاني.")
+        return
+    data, mime = got
+    res = await send_photo(chat_id, data, mime)
+    if not res.get("ok"):
+        await send_text(chat_id, "عملت الصورة بس مش عارف أبعتها. جرب تاني.")
+
+# his writing style, learned only from what he types to Mora
+STYLE_KEY = "style:samples"
+
+def style_get():
+    try:
+        return json.loads(kv_get(STYLE_KEY, "[]"))
+    except Exception:
+        return []
+
+def style_add(txt):
+    txt = (txt or "").strip()
+    if len(txt) < 12:
+        return
+    lst = style_get()
+    if txt in lst:
+        return
+    lst.append(txt[:600])
+    kv_set(STYLE_KEY, json.dumps(lst[-25:], ensure_ascii=False))
+
+def style_block():
+    lst = style_get()
+    if not lst:
+        return ""
+    sample = "\n".join("- " + x for x in lst[-12:])
+    return ("(دي نماذج من كلام صاحبه هو، اتعلم منها أسلوبه: طول الجملة، الكلمات اللي بيستعملها، "
+            "طريقة اللهجة، علامات الترقيم. لما يطلب منك تكتب بأسلوبه، اكتب بنفس الروح دي من غير ما تقلده حرفيًا:\n"
+            + sample + ")\n\n")
+
+# files he sends, stored in the same free memory store
+FILES_KEY = "files"
+FILE_MAX = 2_000_000
+
+def files_get():
+    try:
+        return json.loads(kv_get(FILES_KEY, "[]"))
+    except Exception:
+        return []
+
+def files_set(lst):
+    kv_set(FILES_KEY, json.dumps(lst, ensure_ascii=False))
+
+def store_file(name, mime, data):
+    if not data or len(data) > FILE_MAX:
+        return None
+    idx = files_get()
+    key = "file:" + hashlib.md5((name + str(len(data))).encode()).hexdigest()[:12]
+    kv_set(key, base64.b64encode(data).decode())
+    idx = [f for f in idx if f.get("name") != name]
+    idx.append({"name": name, "mime": mime or "application/octet-stream", "size": len(data), "key": key})
+    files_set(idx[-15:])
+    return name
+
+async def send_stored_file(chat_id, name):
+    idx = files_get()
+    if not idx:
+        await send_text(chat_id, "مفيش ملفات مخزنة عندك.")
+        return
+    hit = None
+    want = (name or "").strip().lower()
+    for f in idx:
+        if want and (want in f.get("name", "").lower()):
+            hit = f
+            break
+    if hit is None and want.isdigit() and 0 < int(want) <= len(idx):
+        hit = idx[int(want) - 1]
+    if hit is None:
+        listing = "\n".join(f"{i}. {f.get('name')}" for i, f in enumerate(idx, 1))
+        await send_text(chat_id, "مش لاقي الملف ده. اللي عندي:\n" + listing)
+        return
+    try:
+        raw = base64.b64decode(kv_get(hit["key"], "") or "")
+    except Exception:
+        raw = b""
+    if not raw:
+        await send_text(chat_id, "الملف ده مش موجود في الذاكرة (ممكن يكون اتشال).")
+        return
+    files = {"document": (hit.get("name", "file"), raw, hit.get("mime", "application/octet-stream"))}
+    await tg_upload("sendDocument", files, {"chat_id": str(chat_id)})
+
 # ---------------- handlers ----------------
 
 HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاجة:
@@ -654,7 +789,10 @@ HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاج�
 • /search كلمة: بحث في الويب
 • /remind 10m حاجة: أفكرك بعد شوية
 • /tasks و /task مهمة: قايمة مهامك (ضيف مهمة ... برضه بتشتغل)
-• /brief 8: بريف يومي بال أخبار ومهامك الساعة 8 الصبح
+• /brief 8: بريف يومي بالأخبار ومهامك الساعة 8 الصبح
+• /image وصف: أعمل صورة من وصفك
+• /files: الملفات اللي خزنتها (هات ملف الاسم يبعتهالك)
+• بأسلوبي: أكتب زي ما بتكتب انت
 • /voice on أو off: الرد الصوتي
 • /clear: نبدأ من جديد
 • /stats: استهلاك اليوم"""
@@ -738,6 +876,26 @@ async def handle_update(update):
             bump_usage()
             await send_text(chat_id, txt or "مش عارف أبحث دلوقتي، جرب تاني.")
             return
+        if text.startswith("/image") or text.startswith("/img"):
+            prompt = text.partition(" ")[2].strip()
+            if not prompt:
+                await send_text(chat_id, "اكتب: /image وصف الصورة")
+                return
+            await make_image(chat_id, prompt)
+            bump_usage()
+            return
+        if text.startswith("/files"):
+            idx = files_get()
+            if not idx:
+                await send_text(chat_id, "مفيش ملفات مخزنة. ابعتلي أي ملف وهو هيتخزن لوحده.")
+            else:
+                await send_text(chat_id, "الملفات اللي عندي:\n" + "\n".join(
+                    f"{i}. {f.get('name')} ({round(f.get('size',0)/1024)} كيلو)" for i, f in enumerate(idx, 1))
+                    + "\n\nهات أي واحد بـ: هات ملف الاسم")
+            return
+        if text.startswith("/get"):
+            await send_stored_file(chat_id, text.partition(" ")[2].strip())
+            return
         if text.startswith("/tasks") or text.startswith("/task"):
             arg = text.partition(" ")[2].strip()
             if arg:
@@ -801,6 +959,15 @@ async def handle_update(update):
         await send_text(chat_id, "مش فاهم الأمر ده. /help")
         return
 
+    m_img = re.match(r"^(?:ارسم|إرسم|اعمل|إعمل|ولد|ولّد)\s+(?:لي|لى)?\s*(?:صورة|صوره)\s*(?:عن|ل|من)?\s*(.+)$", text)
+    if m_img:
+        await make_image(chat_id, m_img.group(1).strip())
+        bump_usage()
+        return
+    m_get = re.match(r"^(?:هات|ابعتلي|ابعثلي|رجّعلي|رجعلي)\s+(?:ملف|الملف)\s+(.+)$", text)
+    if m_get:
+        await send_stored_file(chat_id, m_get.group(1).strip())
+        return
     m_task = re.match(r"^(?:ضيف|ضيّف|أضف|اضف)\s+(?:مهمة|مهمه|task)\s+(.+)$", text)
     if m_task:
         n = add_task(m_task.group(1))
@@ -838,6 +1005,10 @@ async def handle_update(update):
                 await send_text(chat_id, f"تمام، هفكرك بعد {human_delay(secs)}.")
                 return
 
+    if text and not text.startswith("/"):
+        style_add(text)
+        if re.search(r"بأسلوبي|بأسلوبى|زي أسلوبي|بنفس أسلوبي|بأسلوبي أنا", text):
+            text = style_block() + text
     voice_on = kv_get(f"voice:{chat_id}", "1") == "1"
     was_voice = bool(msg.get("voice") or msg.get("audio"))
     parts, has_media, note = [], False, ""
@@ -881,6 +1052,13 @@ async def handle_update(update):
             mime = doc.get("mime_type") or ""
             size = doc.get("file_size") or 0
             data = await tg_download(doc["file_id"]) if size < 40_000_000 else None
+            if data and len(data) <= FILE_MAX:
+                try:
+                    saved = store_file(doc.get("file_name") or "file", mime, data)
+                    if saved:
+                        await send_text(chat_id, f"خزنت الملف: {saved} — تقدر تطلبه في أي وقت بـ: هات ملف {saved}")
+                except Exception as e:
+                    log.warning("store file failed: %s", e)
             if data and (mime == "application/pdf" or doc.get("file_name", "").lower().endswith(".pdf")):
                 if size < 15_000_000:
                     parts.append({"text": text or "اقرا الملف ده ولخصه."})
