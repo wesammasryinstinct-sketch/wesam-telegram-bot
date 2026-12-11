@@ -86,6 +86,18 @@ def kv_set(k, v):
         _conn.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
         _conn.commit()
 
+def kv_del(k):
+    if _redis is not None:
+        try:
+            _redis.delete(k)
+            return
+        except Exception as e:
+            log.warning("redis del failed: %s", e)
+    with _db_lock:
+        _conn.execute("DELETE FROM kv WHERE k=?", (k,))
+        _conn.commit()
+
+
 def history_get(chat_id):
     try:
         return json.loads(kv_get(f"hist:{chat_id}", "[]"))
@@ -1089,6 +1101,7 @@ HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاج�
 • بأسلوبي: أكتب زي ما بتكتب انت
 • /voice on أو off: وضع المكالمة (كل رد ييجي فويس قصير)
 • /clear: نبدأ من جديد
+• /data: تشوف كل اللي متخزن عنك (و/del للمسح)
 • /stats: استهلاك اليوم"""
 
 def today_key():
@@ -1111,6 +1124,37 @@ async def handle_command(chat_id, uid, text):
     if cmd == "/clear":
         kv_set(f"hist:{chat_id}", "[]")
         await send_text(chat_id, "مسحت الكلام القديم. نبدأ من جديد.")
+        return True
+    if cmd == "/data":
+        m, lg, st, fl = mem_get(), log_get(), style_get(), files_get()
+        lines = [f"• الذاكرة (حقايق عنك): {len(m)}",
+                 f"• سجل رسايلك: {len(lg)}",
+                 f"• نماذج من أسلوبك: {len(st)}",
+                 "• ملفات متخزنة: %d%s" % (len(fl), (" — " + "، ".join(f.get("name", "") for f in fl[:5])) if fl else ""),
+                 f"• المحادثة الحالية: {len(history_get(chat_id))}",
+                 "",
+                 "امسح: /del log أو /del style أو /del files أو /del memory أو /del history",
+                 "/del all: يمسح كل ده ويسيب المهام والتذكيرات والتنبيهات زي ما هي"]
+        await send_text(chat_id, "\n".join(lines))
+        return True
+    if cmd == "/del":
+        what = arg.lower()
+        targets = {"log": ("سجل الرسايل", [LOG_KEY], []),
+                   "style": ("نماذج أسلوبك", [STYLE_KEY], []),
+                   "memory": ("الذاكرة", [MEM_KEY], []),
+                   "history": ("المحادثة", [f"hist:{chat_id}"], []),
+                   "files": ("الملفات", [FILES_KEY], [f.get("key") for f in files_get() if f.get("key")]),
+                   "all": ("كل حاجة ما عدا المهام والتذكيرات والتنبيهات",
+                           [LOG_KEY, STYLE_KEY, MEM_KEY, f"hist:{chat_id}", FILES_KEY, DIGEST_KEY],
+                           [f.get("key") for f in files_get() if f.get("key")])}
+        if what not in targets:
+            await send_text(chat_id, "اكتب: /del log أو style أو files أو memory أو history أو all\nودوس /data تشوف المتخزن إيه.")
+            return True
+        label, keys, extra = targets[what]
+        for k in list(keys) + list(extra):
+            kv_del(k)
+        log.info("deleted store=%s keys=%s", what, len(keys) + len(extra))
+        await send_text(chat_id, f"مسحت {label}. مسح فعلي، مش إخفاء.")
         return True
     if cmd == "/stats":
         await send_text(chat_id, f"طلبات النهاردة: {kv_get(today_key(), '0')}\nالموديل الأساسي: {MODEL_MAIN}\nالاحتياطي: {MODEL_GROQ if GROQ_KEY else 'مش متظبط'}")
@@ -1137,10 +1181,14 @@ async def handle_update(update):
     if not msg:
         return
     chat = msg.get("chat") or {}
+    if chat.get("type") != "private":
+        return  # private chat only: never answer in a group or channel
     chat_id = chat.get("id")
     frm = msg.get("from") or {}
     uid = frm.get("id")
     text = (msg.get("text") or "").strip()
+    fwd = bool(msg.get("forward_origin") or msg.get("forward_date") or msg.get("forward_from")
+               or msg.get("forward_sender_name") or msg.get("forward_from_chat"))
 
     # /id works for anyone, before claiming
     if text.split("@")[0] == "/id":
@@ -1431,14 +1479,15 @@ async def handle_update(update):
 
     if text and not text.startswith("/"):
         m_rem = re.match(r"^(?:افتكر|إفتكر|خلي بالك|سجل)\s+(?:إن|ان|أن)?\s*(.+)$", text)
-        if m_rem and len(m_rem.group(1).strip()) > 5:
+        if m_rem and not fwd and len(m_rem.group(1).strip()) > 5:
             ok = mem_add(m_rem.group(1))
             await send_text(chat_id, ("تمام، حفظتها. هفتكرها بعدين." if ok else "دي عندي أصلاً."))
             return
-        if any(h in text for h in FACT_HINTS):
-            mem_add(text)
-        log_add(text)
-        style_add(text)
+        if not fwd:
+            if any(h in text for h in FACT_HINTS):
+                mem_add(text)
+            log_add(text)
+            style_add(text)
         if re.search(r"بأسلوبي|بأسلوبى|زي أسلوبي|بنفس أسلوبي|بأسلوبي أنا", text):
             text = style_block() + text
     voice_on = kv_get(f"voice:{chat_id}", "1") == "1"
@@ -1585,8 +1634,10 @@ async def handle_update(update):
                 await send_text(chat_id, txt, reply_to=msg.get("message_id"))
     else:
         await send_text(chat_id, txt, reply_to=msg.get("message_id"))
-    log.info("reply done voice_mode=%s voice_sent=%s chars=%d secs=%.2f",
-             vmode, voice_sent, len(txt), time.time() - _t0)
+    if fwd:
+        await send_text(chat_id, "ملاحظة: الرسالة دي محوّلة من حد تاني، فمش حفظتها في ذاكرتك ولا في نماذج أسلوبك.")
+    log.info("reply done voice_mode=%s voice_sent=%s chars=%d secs=%.2f fwd=%s",
+             vmode, voice_sent, len(txt), time.time() - _t0, fwd)
 
 # ---------------- app ----------------
 
