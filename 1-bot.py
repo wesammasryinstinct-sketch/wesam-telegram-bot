@@ -6,6 +6,8 @@ Free stack: Gemini 3.5 Flash-Lite (text/image/audio/PDF) + Groq gpt-oss-120b fal
 """
 import os, io, re, json, time, base64, sqlite3, asyncio, logging, secrets, subprocess, tempfile, threading
 import httpx
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Request, Response
 import uvicorn
 
@@ -29,6 +31,7 @@ MODEL_GROQ_VISION = os.environ.get("MODEL_GROQ_VISION", "qwen/qwen3.8-27b")
 VOICE_NAME = os.environ.get("VOICE", "ar-EG-ShakirNeural")
 MAX_HISTORY = 12
 REDIS_URL = os.environ.get("REDIS_URL", "").strip()
+TZ_NAME = os.environ.get("TZ_NAME", "Africa/Cairo").strip()
 
 SYSTEM = (
     "انت «مورا»، مساعد شخصي خاص بصاحبه، مصري. "
@@ -555,6 +558,91 @@ async def reminder_loop():
             log.warning("reminder loop: %s", e)
         await asyncio.sleep(20)
 
+# ---------------- tasks + daily brief ----------------
+
+TASKS_KEY = "tasks"
+
+def tasks_get():
+    try:
+        return json.loads(kv_get(TASKS_KEY, "[]"))
+    except Exception:
+        return []
+
+def tasks_set(lst):
+    kv_set(TASKS_KEY, json.dumps(lst, ensure_ascii=False))
+
+def tasks_text(lst):
+    if not lst:
+        return "مفيش مهام عندك دلوقتي. قولي: ضيف مهمة ..."
+    out = []
+    for i, t in enumerate(lst, 1):
+        out.append(("✅ " if t.get("done") else "▫️ ") + f"{i}. {t.get('text','')}")
+    return "\n".join(out)
+
+def add_task(text):
+    lst = tasks_get()
+    lst.append({"text": text.strip(), "done": False, "created": time.time()})
+    tasks_set(lst)
+    return len(lst)
+
+BRIEF_KEY = "brief"
+
+def brief_get():
+    try:
+        d = json.loads(kv_get(BRIEF_KEY, "{}"))
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    if "hour" not in d:
+        d["hour"] = 8
+        d["minute"] = 0
+    d.setdefault("last", "")
+    return d
+
+def brief_set(d):
+    kv_set(BRIEF_KEY, json.dumps(d, ensure_ascii=False))
+
+async def send_brief(chat_id):
+    now = datetime.now(ZoneInfo(TZ_NAME))
+    blocks = [f"☀️ صباح الخير — {now.strftime('%d/%m')}"]
+    try:
+        news = await tavily_search("أهم أخبار مصر والعالم النهاردة", limit=6)
+    except Exception:
+        news = []
+    if news:
+        lines = []
+        for url, title, snip in news[:6]:
+            lines.append("• " + title.strip()[:160])
+        blocks.append("📰 أخبار النهاردة:\n" + "\n".join(lines))
+    else:
+        blocks.append("📰 مقدرتش أجيب أخبار دلوقتي.")
+    tk = [t for t in tasks_get() if not t.get("done")]
+    if tk:
+        blocks.append("✅ مهامك:\n" + "\n".join("• " + t.get("text", "") for t in tk[:10]))
+    rem = sorted([r for r in reminders_get() if float(r.get("at", 0)) > time.time()], key=lambda r: r.get("at", 0))
+    if rem:
+        blocks.append("⏰ تذكيرات جاية:\n" + "\n".join(
+            "• " + r.get("text", "") + " — " + human_delay(int(float(r["at"]) - time.time())) for r in rem[:8]))
+    await send_text(chat_id, "\n\n".join(blocks))
+
+async def brief_loop():
+    while True:
+        try:
+            oid = owner_id()
+            cfg = brief_get()
+            if oid and cfg.get("hour") is not None:
+                now = datetime.now(ZoneInfo(TZ_NAME))
+                today = now.strftime("%Y-%m-%d")
+                due = now.hour * 60 + now.minute >= int(cfg.get("hour", 8)) * 60 + int(cfg.get("minute", 0) or 0)
+                if cfg.get("last") != today and due:
+                    cfg["last"] = today
+                    brief_set(cfg)
+                    await send_brief(int(oid))
+        except Exception as e:
+            log.warning("brief loop: %s", e)
+        await asyncio.sleep(60)
+
 # ---------------- handlers ----------------
 
 HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاجة:
@@ -565,6 +653,8 @@ HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاج�
 • PDF أو ملف: بقراه وألخصه
 • /search كلمة: بحث في الويب
 • /remind 10m حاجة: أفكرك بعد شوية
+• /tasks و /task مهمة: قايمة مهامك (ضيف مهمة ... برضه بتشتغل)
+• /brief 8: بريف يومي بال أخبار ومهامك الساعة 8 الصبح
 • /voice on أو off: الرد الصوتي
 • /clear: نبدأ من جديد
 • /stats: استهلاك اليوم"""
@@ -648,6 +738,52 @@ async def handle_update(update):
             bump_usage()
             await send_text(chat_id, txt or "مش عارف أبحث دلوقتي، جرب تاني.")
             return
+        if text.startswith("/tasks") or text.startswith("/task"):
+            arg = text.partition(" ")[2].strip()
+            if arg:
+                n = add_task(arg)
+                await send_text(chat_id, f"ضفتها. عندك {n} مهمة. (/tasks تشوفهم)")
+            else:
+                await send_text(chat_id, tasks_text(tasks_get()))
+            return
+        if text.startswith("/done") or text.startswith("/del"):
+            arg = text.partition(" ")[2].strip()
+            lst = tasks_get()
+            try:
+                i = int(arg) - 1
+                assert 0 <= i < len(lst)
+            except Exception:
+                await send_text(chat_id, "اكتب رقم المهمة من /tasks")
+                return
+            if text.startswith("/done"):
+                lst[i]["done"] = True
+                await send_text(chat_id, "تمام، علّمتها خلصت ✅")
+            else:
+                lst.pop(i)
+                await send_text(chat_id, "شلتها من القايمة.")
+            tasks_set(lst)
+            return
+        if text.startswith("/brief"):
+            arg = text.partition(" ")[2].strip().lower()
+            cfg = brief_get()
+            if arg in ("off", "ايقاف", "إيقاف"):
+                cfg["hour"] = None
+                brief_set(cfg)
+                await send_text(chat_id, "قفلت البريف اليومي.")
+                return
+            if arg:
+                m = re.match(r"^(\d{1,2})(?::(\d{2}))?$", arg)
+                if not m:
+                    await send_text(chat_id, "اكتب الساعة كده: /brief 8 أو /brief 7:30 أو /brief off")
+                    return
+                cfg["hour"] = int(m.group(1))
+                cfg["minute"] = int(m.group(2) or 0)
+                cfg["last"] = ""
+                brief_set(cfg)
+                await send_text(chat_id, f"تمام، هبعتلك بريف كل يوم الساعة {cfg['hour']:02d}:{cfg['minute']:02d} بتوقيت القاهرة.")
+                return
+            await send_text(chat_id, f"البريف اليومي على الساعة {cfg.get('hour')}:{int(cfg.get('minute',0) or 0):02d} بتوقيت القاهرة. غيّرها بـ /brief 7:30 أو اقفله بـ /brief off.")
+            return
         if text.startswith("/remind"):
             arg = text.partition(" ")[2].strip()
             w, _, what = arg.partition(" ")
@@ -665,6 +801,30 @@ async def handle_update(update):
         await send_text(chat_id, "مش فاهم الأمر ده. /help")
         return
 
+    m_task = re.match(r"^(?:ضيف|ضيّف|أضف|اضف)\s+(?:مهمة|مهمه|task)\s+(.+)$", text)
+    if m_task:
+        n = add_task(m_task.group(1))
+        await send_text(chat_id, f"ضفتها. عندك {n} مهمة. (/tasks تشوفهم)")
+        return
+    m_done = re.match(r"^(?:خلصت|خلّصت|انهيت|أنهيت)\s+(.+)$", text)
+    if m_done:
+        want = m_done.group(1).strip()
+        lst = tasks_get()
+        hit = None
+        if want.isdigit() and 0 < int(want) <= len(lst):
+            hit = int(want) - 1
+        else:
+            for i, t in enumerate(lst):
+                if want and want in t.get("text", ""):
+                    hit = i
+                    break
+        if hit is None:
+            await send_text(chat_id, "مش لاقي المهمة دي. /tasks وشوف الأرقام.")
+        else:
+            lst[hit]["done"] = True
+            tasks_set(lst)
+            await send_text(chat_id, "تمام، علّمتها خلصت ✅")
+        return
     if text.startswith("فكرني") or text.startswith("ذكرني"):
         secs = parse_when(text)
         if secs:
@@ -691,6 +851,8 @@ async def handle_update(update):
                 if tr:
                     parts.append({"text": f"(رسالة صوتية، نصها: {tr})\n" + (text or "")})
                     note = tr
+                    if len(tr) > 180 or re.search(r"نظم|نظّم|رتّب|خطة|خطّه|نوت|ملاحظات", (text or "")):
+                        parts.append({"text": "الفويس ده طويل أو صاحبه عايز تنظيم. رتّب اللي قاله في نقاط واضحة تحت عناوين صغيرة، وحط في الآخر (محتاج قرار / الخطوة الجاية) لو فيه. متضيفش أي معلومة من عندك."})
                 else:
                     parts.append({"text": (text + "\n\n" if text else "") + "(رسالة صوتية)"})
                     parts.append({"inline_data": {"mime_type": "audio/ogg", "data": base64.b64encode(audio).decode()}})
@@ -836,6 +998,7 @@ async def on_start():
         log.error("TELEGRAM_BOT_TOKEN missing")
         return
     asyncio.create_task(reminder_loop())
+    asyncio.create_task(brief_loop())
     if MODE == "polling":
         asyncio.create_task(poll_loop())
     elif WEBHOOK_URL:
