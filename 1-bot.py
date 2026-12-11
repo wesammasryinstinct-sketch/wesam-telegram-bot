@@ -425,6 +425,46 @@ async def send_voice(chat_id, text, reply_to=None):
     res = await tg_upload("sendVoice", files, payload)
     return bool(res.get("ok"))
 
+
+def voice_mode(chat_id):
+    """Voice-conversation mode: every reply comes back as a short voice note."""
+    return kv_get(f"voice:{chat_id}", "1") == "1"
+
+
+SPOKEN_HINT = ("(الرد ده هيطلع صوت في تليجرام، فاتكلم زي مكالمة: جملة أو جملتين قصار بالعامية المصرية، "
+               "ابدأ بالرد على طول، من غير قوايم ولا ماركداون ولا رموز ولا إيموجي ولا مقدمات. "
+               "لو الموضوع محتاج تفاصيل كتير، قول أهم حاجة واسأله لو عايز الباقي.)")
+
+
+def speakable(txt, limit=600):
+    """Make a written reply read naturally out loud."""
+    t = txt or ""
+    t = re.sub(r"```.*?```", " ", t, flags=re.S)
+    t = re.sub(r"https?://\S+", " ", t)
+    t = re.sub(r"^\s*([-\u2022*]|\d+[.)])\s*", "", t, flags=re.M)
+    t = re.sub(r"[*_`#>|]+", " ", t)
+    t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) > limit:
+        cut = t[:limit]
+        for sep in (". ", "\u061f ", "! ", "\u060c "):
+            i = cut.rfind(sep)
+            if i > limit * 0.5:
+                cut = cut[:i + 1]
+                break
+        t = cut.strip()
+    return t or (txt or "")[:limit]
+
+
+def looks_structured(txt):
+    """Long or list-like answers also go out as text."""
+    t = txt or ""
+    if len(t) > 400:
+        return True
+    if re.search(r"(^|\n)\s*([-\u2022*]|\d+[.)])\s", t):
+        return True
+    return bool(re.search(r"```|\|.*\|", t))
+
 # ---------------- links, youtube, reminders ----------------
 
 URL_RE = re.compile(r"https?://[^\s<>\"'\u0600-\u06FF]+")
@@ -1037,7 +1077,7 @@ HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاج�
 • /image وصف: أعمل صورة من وصفك
 • /files: الملفات اللي خزنتها (هات ملف الاسم يبعتهالك)\n• /plan مهمة: خطة بخطوات (و/progress و"خلصت خطوة 1")\n• بلغني لو حصل كذا: تنبيه بيراقب لوحده (/watches)\n• /memory: اللي فاكره عنك (و"افتكر إن ..." تحفظ حاجة)\n• /forget رقم: تمسح حاجة من الذاكرة
 • بأسلوبي: أكتب زي ما بتكتب انت
-• /voice on أو off: الرد الصوتي
+• /voice on أو off: وضع المكالمة (كل رد ييجي فويس قصير)
 • /clear: نبدأ من جديد
 • /stats: استهلاك اليوم"""
 
@@ -1067,16 +1107,22 @@ async def handle_command(chat_id, uid, text):
         return True
     if cmd == "/voice":
         v = arg.lower()
-        if v in ("on", "off"):
-            kv_set(f"voice:{chat_id}", "1" if v == "on" else "0")
-            await send_text(chat_id, "الرد الصوتي شغال." if v == "on" else "الرد الصوتي مقفول.")
+        if v in ("on", "off", "تشغيل", "قفل", "ايقاف", "إيقاف"):
+            on = v in ("on", "تشغيل")
+            kv_set(f"voice:{chat_id}", "1" if on else "0")
+            if on:
+                await send_text(chat_id, "وضع المكالمة شغال. ابعت فويس وأنا أرد عليك بفويس قصير، والكلام الكتابة برضه هيرد صوت.")
+            else:
+                await send_text(chat_id, "وضع المكالمة مقفول. هرجع أرد كتابة زي الأول.")
         else:
-            await send_text(chat_id, "اكتب /voice on أو /voice off")
+            cur = "شغال" if voice_mode(chat_id) else "مقفول"
+            await send_text(chat_id, f"وضع المكالمة {cur}. اكتب /voice on أو /voice off")
         return True
     return False
 
 
 async def handle_update(update):
+    _t0 = time.time()
     msg = update.get("message") or update.get("edited_message") or {}
     if not msg:
         return
@@ -1499,6 +1545,9 @@ async def handle_update(update):
             return
         parts = [{"text": mem_block(text) + text}]
 
+    if (voice_mode(chat_id) or was_voice) and not any("رتّب اللي قاله" in (p.get("text") or "") for p in parts):
+        parts.append({"text": SPOKEN_HINT})
+
     await tg("sendChatAction", chat_id=chat_id, action="typing")
     txt, err = await think(chat_id, parts, has_media=has_media)
     bump_usage()
@@ -1512,9 +1561,21 @@ async def handle_update(update):
 
     history_push(chat_id, "user", text or note or "[ميديا]")
     history_push(chat_id, "assistant", txt)
-    await send_text(chat_id, txt, reply_to=msg.get("message_id"))
-    if voice_on or was_voice:
-        await send_voice(chat_id, txt, reply_to=msg.get("message_id"))
+    vmode = voice_mode(chat_id) or was_voice
+    structured = looks_structured(txt)
+    voice_sent = False
+    if vmode:
+        if structured:
+            await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+            voice_sent = await send_voice(chat_id, speakable(txt), reply_to=msg.get("message_id"))
+        else:
+            voice_sent = await send_voice(chat_id, speakable(txt), reply_to=msg.get("message_id"))
+            if not voice_sent:
+                await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+    else:
+        await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+    log.info("reply done voice_mode=%s voice_sent=%s chars=%d secs=%.2f",
+             vmode, voice_sent, len(txt), time.time() - _t0)
 
 # ---------------- app ----------------
 
