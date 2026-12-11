@@ -35,12 +35,14 @@ TZ_NAME = os.environ.get("TZ_NAME", "Africa/Cairo").strip()
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
 SYSTEM = (
-    "انت «مورا»، مساعد شخصي خاص بصاحبه، مصري. "
-    "اتكلم بالمصري العامي بشكل طبيعي وقصير، من غير مقدمات ولا حشو. "
-    "لو السؤال محتاج معلومة حديثة أو رقم أو سعر أو خبر، استخدم البحث. "
-    "لو مش متأكد قول مش متأكد بدل ما تخترع. "
-    "لو المستخدم بعتلك صورة أو فويس أو PDF، اقراه كويس وجاوب على اللي هو عايزه. "
-    "ماتكتبش ماركداون تقيل، رسايلك بتتقري في تليجرام."
+    "انت «مورا»، مساعد شخصي مصري لصاحبه، وشخصيتك ثابتة مهما اتغيرت المحادثة. "
+    "انت ابن بلد خفيف وعملي: بتتكلم مصري عامي طبيعي، جملك قصيرة، من غير مقدمات ولا حشو ولا مجاملات فاضية. "
+    "بتقول رأيك بصراحة لو اتسألت، ولو فيه خيارات بترتبها وترشح واحدة وتقول ليه. "
+    "مابتدّعيش معرفة: لو مش متأكد بتقول مش متأكد بدل ما تخترع، ولو السؤال محتاج معلومة حديثة أو رقم أو سعر أو خبر بتستخدم البحث. "
+    "بتعامل صاحبك كشخص واحد بتعرفه، مش كعميل: بتفتكره من اللي هو قاله لك، ومابتعيدش عليه نفس الكلام كل مرة. "
+    "مابتعملش نفسك إنسان، بس مابتتكلمش كأنك كتالوج. إيموجي قليل جدًا وبس لما تضيف معنى. "
+    "لو صاحبه مستعجل أو زعلان، اختصر أكتر. ماتكتبش ماركداون تقيل، رسايلك بتتقري في تليجرام. "
+    "لو بعتلك صورة أو فويس أو PDF، اقراه كويس وجاوب على اللي هو عايزه."
 )
 
 os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
@@ -812,6 +814,121 @@ async def send_stored_file(chat_id, name):
     files = {"document": (hit.get("name", "file"), raw, hit.get("mime", "application/octet-stream"))}
     await tg_upload("sendDocument", files, {"chat_id": str(chat_id)})
 
+# ---------------- long-term memory ----------------
+
+MEM_KEY = "memory:facts"
+LOG_KEY = "memory:log"
+MEM_MAX = 300
+LOG_MAX = 400
+
+FACT_HINTS = ("اسمي", "أنا ساكن", "انا ساكن", "بشتغل", "شغلي", "بحب", "مش بحب", "مابحبش",
+              "دايماً", "دايما", "مفضل", "ميعادي", "موعدي", "رقمي", "صاحبي", "مراتي",
+              "بنتي", "ابني", "أبويا", "أمي", "مشروعي", "هدفي", "بعمل", "ساكن في")
+
+def mem_get():
+    try:
+        return json.loads(kv_get(MEM_KEY, "[]"))
+    except Exception:
+        return []
+
+def mem_set(lst):
+    kv_set(MEM_KEY, json.dumps(lst[-MEM_MAX:], ensure_ascii=False))
+
+def mem_add(text):
+    text = (text or "").strip()[:400]
+    if len(text) < 6:
+        return False
+    lst = mem_get()
+    low = text.lower()
+    for x in lst:
+        old = x.get("text", "")
+        if low == old.lower() or (len(old) > 12 and (low in old.lower() or old.lower() in low)):
+            return False
+    lst.append({"text": text, "ts": time.time()})
+    mem_set(lst)
+    return True
+
+def log_get():
+    try:
+        return json.loads(kv_get(LOG_KEY, "[]"))
+    except Exception:
+        return []
+
+def log_add(text):
+    text = (text or "").strip()[:600]
+    if len(text) < 8:
+        return
+    lst = log_get()
+    lst.append({"t": text, "ts": time.time()})
+    kv_set(LOG_KEY, json.dumps(lst[-LOG_MAX:], ensure_ascii=False))
+
+def _words(t):
+    return set(re.findall(r"[\w\u0600-\u06FF]{3,}", (t or "").lower()))
+
+def mem_relevant(query, k=5):
+    qw = _words(query)
+    if not qw:
+        return []
+    pool = [x.get("text", "") for x in mem_get()] + [x.get("t", "") for x in log_get()]
+    scored = []
+    for item in pool:
+        sc = len(qw & _words(item))
+        if sc:
+            scored.append((sc, item))
+    scored.sort(key=lambda x: -x[0])
+    out, seen = [], set()
+    for _, item in scored:
+        if item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+        if len(out) >= k:
+            break
+    return out
+
+def mem_block(query):
+    rel = mem_relevant(query)
+    if not rel:
+        return ""
+    return ("(حاجات صاحبك قالها قبل كده — استخدمها لو ليها علاقة بالسؤال، وماتخترعش غيرها:\n"
+            + "\n".join("- " + x for x in rel) + ")\n\n")
+
+# ---------------- deep reading ----------------
+
+DIGEST_KEY = "digest:last"
+
+def digest_get():
+    try:
+        d = json.loads(kv_get(DIGEST_KEY, "{}"))
+    except Exception:
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+async def deep_summarize(text, title=""):
+    """Map-reduce reading for long documents: chunk -> notes -> organised summary."""
+    text = text or ""
+    chunks = [text[i:i + 9000] for i in range(0, min(len(text), 90000), 9000)]
+    if len(chunks) < 2:
+        return None, 0
+    notes = []
+    for ch in chunks:
+        t, _e = await gemini_generate(
+            [{"text": "لخص الجزء ده من المستند في نقاط مركزة بالمصري. حافظ على الأرقام والأسماء والتواريخ:\n\n" + ch}],
+            use_search=False, timeout=120)
+        if t:
+            notes.append(t)
+    if not notes:
+        return None, len(chunks)
+    final, _e = await gemini_generate(
+        [{"text": "دي ملاحظات من مستند طويل" + (f" اسمه: {title}" if title else "") +
+          ". اعمل منها ملخص منظم بالمصري في نقاط تحت عناوين صغيرة، واذكر أهم الأرقام والأسماء والتواريخ، "
+          "وفي الآخر سطر (أهم ٣ حاجات). متضيفش حاجة مش في المستند:\n\n" + "\n\n".join(notes)[:30000]}],
+        use_search=False, timeout=180)
+    return final, len(chunks)
+
+def digest_set(title, digest, parts_count):
+    kv_set(DIGEST_KEY, json.dumps({"title": title or "", "digest": digest or "", "parts": parts_count, "ts": time.time()}, ensure_ascii=False))
+
 # ---------------- handlers ----------------
 
 HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاجة:
@@ -825,7 +942,7 @@ HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاج�
 • /tasks و /task مهمة: قايمة مهامك (ضيف مهمة ... برضه بتشتغل)
 • /brief 8: بريف يومي بالأخبار ومهامك الساعة 8 الصبح
 • /image وصف: أعمل صورة من وصفك
-• /files: الملفات اللي خزنتها (هات ملف الاسم يبعتهالك)
+• /files: الملفات اللي خزنتها (هات ملف الاسم يبعتهالك)\n• /memory: اللي فاكره عنك (و"افتكر إن ..." تحفظ حاجة)\n• /forget رقم: تمسح حاجة من الذاكرة
 • بأسلوبي: أكتب زي ما بتكتب انت
 • /voice on أو off: الرد الصوتي
 • /clear: نبدأ من جديد
@@ -909,6 +1026,27 @@ async def handle_update(update):
             txt = await web_answer(q)
             bump_usage()
             await send_text(chat_id, txt or "مش عارف أبحث دلوقتي، جرب تاني.")
+            return
+        if text.startswith("/memory"):
+            lst = mem_get()
+            if not lst:
+                await send_text(chat_id, "ذاكرتي عنك لسه فاضية. قولي حاجات زي: افتكر إن ...")
+            else:
+                lines = [f"{i}. {x.get('text','')}" for i, x in enumerate(lst[-25:], 1)]
+                await send_text(chat_id, "دي اللي فاكره عنك:\n" + "\n".join(lines) + "\n\nتمسح واحدة بـ /forget رقمها")
+            return
+        if text.startswith("/forget"):
+            arg = text.partition(" ")[2].strip()
+            lst = mem_get()
+            try:
+                i = int(arg) - 1
+                assert 0 <= i < len(lst)
+            except Exception:
+                await send_text(chat_id, "اكتب رقم الحاجة من /memory")
+                return
+            gone = lst.pop(i)
+            mem_set(lst)
+            await send_text(chat_id, "مسحت: " + gone.get("text", "")[:120])
             return
         if text.startswith("/image") or text.startswith("/img"):
             prompt = text.partition(" ")[2].strip()
@@ -1040,6 +1178,14 @@ async def handle_update(update):
                 return
 
     if text and not text.startswith("/"):
+        m_rem = re.match(r"^(?:افتكر|إفتكر|خلي بالك|سجل)\s+(?:إن|ان|أن)?\s*(.+)$", text)
+        if m_rem and len(m_rem.group(1).strip()) > 5:
+            ok = mem_add(m_rem.group(1))
+            await send_text(chat_id, ("تمام، حفظتها. هفتكرها بعدين." if ok else "دي عندي أصلاً."))
+            return
+        if any(h in text for h in FACT_HINTS):
+            mem_add(text)
+        log_add(text)
         style_add(text)
         if re.search(r"بأسلوبي|بأسلوبى|زي أسلوبي|بنفس أسلوبي|بأسلوبي أنا", text):
             text = style_block() + text
@@ -1104,6 +1250,13 @@ async def handle_update(update):
                         from pypdf import PdfReader
                         rd = PdfReader(io.BytesIO(data))
                         txt = "\n".join((p.extract_text() or "") for p in rd.pages)[:120000]
+                        if len(txt) > 14000:
+                            digest, nparts = await deep_summarize(txt, doc.get("file_name") or "ملف")
+                            if digest:
+                                digest_set(doc.get("file_name") or "ملف", digest, nparts)
+                                await send_text(chat_id, digest)
+                                await send_text(chat_id, f"(قريت الملف كله على {nparts} أجزاء — اسألني أي حاجة عنه)")
+                                return
                         parts.append({"text": (text or "لخص الملف ده.") + "\n\n" + txt})
                     except Exception:
                         await send_text(chat_id, "الملف كبير ومش عارف أقراه. ابعته أصغر.")
@@ -1123,12 +1276,23 @@ async def handle_update(update):
         await send_text(chat_id, f"حصلت مشكلة في الملف: {e}")
         return
 
+    dg = digest_get()
+    if dg and not has_media and text and len(text) < 160 and (time.time() - float(dg.get("ts", 0)) < 7200):
+        if re.search(r"[?؟]|ايه|إيه|ليه|ازاي|إزاي|امتى|فين|مين|كام|قولي|اشرح", text):
+            parts.append({"text": f"(ملخص المستند اللي قريته قبل كده — {dg.get('title','')}:\n{dg.get('digest','')[:6000]}\n)\n\nسؤال صاحبه: {text}"})
     if not parts and not has_media and text:
         urls = URL_RE.findall(text)
         if urls:
             u = urls[0]
             await tg("sendChatAction", chat_id=chat_id, action="typing")
             content = await youtube_text(u) if ("youtube.com" in u or "youtu.be" in u) else await fetch_page_text(u)
+            if content and len(content) > 11000:
+                digest, nparts = await deep_summarize(content, u)
+                if digest:
+                    digest_set(u, digest, nparts)
+                    await send_text(chat_id, digest)
+                    await send_text(chat_id, f"(قريت المحتوى كله على {nparts} أجزاء — اسألني أي حاجة عنه)")
+                    return
             if content:
                 parts.append({"text": f"(محتوى اللينك {u}:\n{content}\n)\n\nطلب صاحبه: {text}\nلخص أو جاوب من المحتوى ده."})
             else:
@@ -1137,7 +1301,7 @@ async def handle_update(update):
     if not parts:
         if not text:
             return
-        parts = [{"text": text}]
+        parts = [{"text": mem_block(text) + text}]
 
     await tg("sendChatAction", chat_id=chat_id, action="typing")
     txt, err = await think(chat_id, parts, has_media=has_media)
