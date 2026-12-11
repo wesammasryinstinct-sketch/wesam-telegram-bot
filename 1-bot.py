@@ -33,6 +33,10 @@ MAX_HISTORY = 12
 REDIS_URL = os.environ.get("REDIS_URL", "").strip()
 TZ_NAME = os.environ.get("TZ_NAME", "Africa/Cairo").strip()
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+HORDE_BASE = os.environ.get("HORDE_BASE", "https://oai.aihorde.net/v1").strip().rstrip("/")
+HORDE_KEY = os.environ.get("HORDE_KEY", "0000000000").strip()
+HORDE_MODEL = os.environ.get("HORDE_MODEL", "koboldcpp/G4-MeroMero-26B-A4B-it-uncensored-heretic").strip()
+HORDE_TIMEOUT = float(os.environ.get("HORDE_TIMEOUT", "30"))
 
 SYSTEM = (
     "انت «مورا»، مساعد شخصي مصري لصاحبه، وشخصيتك ثابتة مهما اتغيرت المحادثة. "
@@ -285,6 +289,36 @@ async def groq_chat(messages, model=MODEL_GROQ, timeout=120):
         return None, f"http{r.status_code}:{r.text[:300]}"
 
 
+MODE_KEY = "mode"
+
+
+def uncensored_mode(chat_id):
+    return kv_get(f"{MODE_KEY}:{chat_id}", "default") == "uncensored"
+
+
+async def horde_chat(flat, timeout=None):
+    """AI Horde OpenAI-compatible chat (anonymous key, free, no card)."""
+    url = f"{HORDE_BASE}/chat/completions"
+    body = {"model": HORDE_MODEL,
+            "messages": [{"role": "system", "content": SYSTEM},
+                         {"role": "user", "content": flat[:12000]}],
+            "max_tokens": 600, "temperature": 0.7}
+    try:
+        async with httpx.AsyncClient(timeout=timeout or HORDE_TIMEOUT) as c:
+            r = await c.post(url, headers={"Authorization": f"Bearer {HORDE_KEY}",
+                                           "Content-Type": "application/json"}, json=body)
+        if r.status_code != 200:
+            return None, f"http{r.status_code}:{r.text[:120]}"
+        d = r.json()
+        msg = ((d.get("choices") or [{}])[0].get("message") or {})
+        txt = (msg.get("content") or "").strip()
+        if not txt:
+            return None, "empty"
+        return txt, None
+    except Exception as e:
+        return None, f"{type(e).__name__}:{str(e)[:80]}"
+
+
 async def groq_transcribe(audio_bytes, filename="voice.ogg"):
     if not GROQ_KEY:
         return None, "no_groq_key"
@@ -317,6 +351,14 @@ async def think(chat_id, parts, has_media=False, heavy=False):
     hist = history_block(chat_id)
     if hist:
         parts = [{"text": hist}] + parts
+    if uncensored_mode(chat_id) and not has_media:
+        flat = "\n\n".join(p.get("text", "") for p in parts if p.get("text"))
+        txt, herr = await horde_chat(flat)
+        if txt:
+            log.info("horde ok chars=%d", len(txt))
+            kv_set(f"lastprov:{chat_id}", "horde")
+            return txt, None
+        log.warning("horde failed (%s) -> gemini", herr)
     order = []
     if heavy or has_media:
         order = [("gemini", MODEL_MAIN), ("gemini", MODEL_HEAVY)]
@@ -333,6 +375,7 @@ async def think(chat_id, parts, has_media=False, heavy=False):
                 continue
             txt, err = await gemini_generate(parts, model=model)
             if txt:
+                kv_set(f"lastprov:{chat_id}", "gemini")
                 return txt, None
             last_err = err or "failed"
             if err and err.startswith("blocked"):
@@ -357,6 +400,7 @@ async def think(chat_id, parts, has_media=False, heavy=False):
                 txt, err = await groq_chat([{"role": "system", "content": SYSTEM},
                                             {"role": "user", "content": flat}])
             if txt:
+                kv_set(f"lastprov:{chat_id}", "groq")
                 return txt, None
             last_err = err or "failed"
     return None, last_err
@@ -1100,6 +1144,7 @@ HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاج�
 • /files: الملفات اللي خزنتها (هات ملف الاسم يبعتهالك)\n• /plan مهمة: خطة بخطوات (و/progress و"خلصت خطوة 1")\n• بلغني لو حصل كذا: تنبيه بيراقب لوحده (/watches)\n• /memory: اللي فاكره عنك (و"افتكر إن ..." تحفظ حاجة)\n• /forget رقم: تمسح حاجة من الذاكرة
 • بأسلوبي: أكتب زي ما بتكتب انت
 • /voice on أو off: وضع المكالمة (كل رد ييجي فويس قصير)
+• /mode: تختار الموديل: عادي (Gemini) أو حر بدون قيود (/mode حر)
 • /clear: نبدأ من جديد
 • /data: تشوف كل اللي متخزن عنك (و/del للمسح)
 • /stats: استهلاك اليوم"""
@@ -1124,6 +1169,19 @@ async def handle_command(chat_id, uid, text):
     if cmd == "/clear":
         kv_set(f"hist:{chat_id}", "[]")
         await send_text(chat_id, "مسحت الكلام القديم. نبدأ من جديد.")
+        return True
+    if cmd == "/mode":
+        v = arg.lower()
+        if v in ("حر", "uncensored", "بدون قيود", "horde", "مفتوح"):
+            kv_set(f"{MODE_KEY}:{chat_id}", "uncensored")
+            await send_text(chat_id, "تمام، بقيت أرد بالموديل الحر (بدون قيود). ممكن يكون أبطأ من العادي، "
+                                     "ولو ماردش في 30 ثانية هرد بالموديل العادي.\nترجع: /mode عادي")
+        elif v in ("عادي", "default", "gemini", "العادي"):
+            kv_set(f"{MODE_KEY}:{chat_id}", "default")
+            await send_text(chat_id, "رجعت للموديل العادي (Gemini).")
+        else:
+            cur = "حر (بدون قيود)" if uncensored_mode(chat_id) else "عادي (Gemini)"
+            await send_text(chat_id, f"الموديل الحالي: {cur}\nتبدل بـ: /mode حر أو /mode عادي")
         return True
     if cmd == "/data":
         m, lg, st, fl = mem_get(), log_get(), style_get(), files_get()
@@ -1157,7 +1215,7 @@ async def handle_command(chat_id, uid, text):
         await send_text(chat_id, f"مسحت {label}. مسح فعلي، مش إخفاء.")
         return True
     if cmd == "/stats":
-        await send_text(chat_id, f"طلبات النهاردة: {kv_get(today_key(), '0')}\nالموديل الأساسي: {MODEL_MAIN}\nالاحتياطي: {MODEL_GROQ if GROQ_KEY else 'مش متظبط'}")
+        await send_text(chat_id, f"طلبات النهاردة: {kv_get(today_key(), '0')}\nالموديل الأساسي: {MODEL_MAIN}\nالاحتياطي: {MODEL_GROQ if GROQ_KEY else 'مش متظبط'}\nالموديل المختار: {'حر (بدون قيود)' if uncensored_mode(chat_id) else 'عادي'}\nآخر رد من: {kv_get(f'lastprov:{chat_id}', '—')}")
         return True
     if cmd == "/voice":
         v = arg.lower()
