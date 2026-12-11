@@ -6,7 +6,7 @@ Free stack: Gemini 3.5 Flash-Lite (text/image/audio/PDF) + Groq gpt-oss-120b fal
 """
 import os, io, re, json, time, base64, hashlib, sqlite3, asyncio, logging, secrets, subprocess, tempfile, threading, urllib.parse
 import httpx
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Request, Response
 import uvicorn
@@ -49,6 +49,35 @@ SYSTEM = (
     "لو بعتلك صورة أو فويس أو PDF، اقراه كويس وجاوب على اللي هو عايزه."
 )
 
+BOT_COMMANDS = [
+    ("start", "ابدأ من الأول"),
+    ("help", "كل الأوامر"),
+    ("voice", "وضع المكالمة: فويس داخل وفويس خارج"),
+    ("mode", "الموديل: عادي أو حر بدون قيود"),
+    ("search", "بحث في الويب"),
+    ("image", "اعمل صورة من وصفك"),
+    ("remind", "تذكير: 10m أو daily 8:00 أو weekly الأحد 20:00"),
+    ("reminders", "قايمة التذكيرات"),
+    ("task", "ضيف مهمة"),
+    ("tasks", "قايمة المهام"),
+    ("done", "علّم مهمة خلصت"),
+    ("plan", "خطة بخطوات لمهمة"),
+    ("progress", "تقدم المهام الطويلة"),
+    ("brief", "البريف اليومي: /brief 8"),
+    ("watches", "التنبيهات اللي بيراقبها"),
+    ("memory", "اللي فاكره عنك"),
+    ("forget", "امسح حاجة من الذاكرة"),
+    ("data", "كل اللي متخزن عنك"),
+    ("del", "امسح المتخزن: log/style/files/memory/history/all"),
+    ("files", "الملفات اللي خزنتها"),
+    ("get", "هات ملف متخزن"),
+    ("backup", "نسخة احتياطية من الذاكرة"),
+    ("restore", "رجّع نسخة (reply على الملف)"),
+    ("clear", "امسح المحادثة"),
+    ("stats", "استهلاك اليوم والموديل"),
+    ("id", "الايدي بتاعك"),
+]
+
 os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 _db_lock = threading.Lock()
 _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -72,7 +101,8 @@ def kv_get(k, default=None):
     if _redis is not None:
         try:
             v = _redis.get(k)
-            return v if v is not None else default
+            if v is not None:
+                return v
         except Exception as e:
             log.warning("redis get failed: %s", e)
     with _db_lock:
@@ -80,15 +110,39 @@ def kv_get(k, default=None):
     return row[0] if row else default
 
 def kv_set(k, v):
+    v = str(v)
     if _redis is not None:
         try:
-            _redis.set(k, str(v))
-            return
+            _redis.set(k, v)
         except Exception as e:
             log.warning("redis set failed: %s", e)
     with _db_lock:
-        _conn.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+        _conn.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
         _conn.commit()
+
+
+def kv_replay_sqlite():
+    """Redis restarted empty but the local mirror still has data: push it back."""
+    if _redis is None:
+        return 0
+    try:
+        if _redis.exists("owner"):
+            return 0
+        with _db_lock:
+            rows = _conn.execute("SELECT k, v FROM kv").fetchall()
+        n = 0
+        for k, v in rows:
+            try:
+                _redis.set(k, v)
+                n += 1
+            except Exception:
+                break
+        if n:
+            log.info("kv replay from sqlite: %d keys", n)
+        return n
+    except Exception as e:
+        log.warning("kv replay failed: %s", e)
+        return 0
 
 def kv_del(k):
     if _redis is not None:
@@ -100,6 +154,9 @@ def kv_del(k):
     with _db_lock:
         _conn.execute("DELETE FROM kv WHERE k=?", (k,))
         _conn.commit()
+
+
+kv_replay_sqlite()
 
 
 def history_get(chat_id):
@@ -356,12 +413,12 @@ def history_block(chat_id):
     return "آخر الكلام بينكم:\n" + "\n".join(lines) + "\n\n"
 
 
-async def think(chat_id, parts, has_media=False, heavy=False):
+async def think(chat_id, parts, has_media=False, heavy=False, skip_horde=False):
     """Route to the best free model. Returns (text, error)."""
     hist = history_block(chat_id)
     if hist:
         parts = [{"text": hist}] + parts
-    if uncensored_mode(chat_id) and not has_media:
+    if uncensored_mode(chat_id) and not has_media and not skip_horde:
         flat = "\n\n".join(p.get("text", "") for p in parts if p.get("text"))
         txt, herr = await horde_chat(flat)
         if txt:
@@ -654,6 +711,35 @@ def parse_when(s):
         return int(m.group(1)) * 3600
     return None
 
+DOW_AR = {"السبت": 5, "الاحد": 6, "الأحد": 6, "الجمعة": 4, "الخميس": 3, "الاربع": 2, "الأربع": 2,
+         "الاربعاء": 2, "الأربعاء": 2, "الثلاثاء": 1, "الثلاث": 1, "الاتنين": 0, "الاثنين": 0,
+         "saturday": 5, "sunday": 6, "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "friday": 4}
+DOW_NAME = {0: "الاتنين", 1: "الثلاثاء", 2: "الأربع", 3: "الخميس", 4: "الجمعة", 5: "السبت", 6: "الأحد"}
+
+
+def next_ts(h, m, dow=None):
+    now = datetime.now(ZoneInfo(TZ_NAME))
+    t = now.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+    if dow is None:
+        if t <= now:
+            t += timedelta(days=1)
+    else:
+        t += timedelta(days=(int(dow) - now.weekday()) % 7)
+        if t <= now:
+            t += timedelta(days=7)
+    return t.timestamp()
+
+
+def rem_label(r):
+    ev = r.get("every")
+    if ev == "daily":
+        return "كل يوم %02d:%02d — %s" % (int(r.get("h", 0)), int(r.get("m", 0)), r.get("text", ""))
+    if ev == "weekly":
+        return "كل %s %02d:%02d — %s" % (DOW_NAME.get(int(r.get("dow", 0)), ""), int(r.get("h", 0)),
+                                         int(r.get("m", 0)), r.get("text", ""))
+    return "%s — بعد %s" % (r.get("text", ""), human_delay(int(float(r.get("at", 0)) - time.time())))
+
+
 def human_delay(secs):
     if secs < 90:
         return f"{secs} ثانية"
@@ -668,11 +754,17 @@ async def reminder_loop():
             lst = reminders_get()
             due = [r for r in lst if float(r.get("at", 0)) <= now]
             if due:
-                reminders_set([r for r in lst if float(r.get("at", 0)) > now])
+                keep = [r for r in lst if float(r.get("at", 0)) > now]
                 oid = owner_id()
                 for r in due:
                     if oid:
                         await send_text(int(oid), "⏰ تذكير: " + r.get("text", ""))
+                    if r.get("every") in ("daily", "weekly"):
+                        nxt = dict(r)
+                        nxt["at"] = next_ts(r.get("h", 8), r.get("m", 0),
+                                            r.get("dow") if r.get("every") == "weekly" else None)
+                        keep.append(nxt)
+                reminders_set(keep)
         except Exception as e:
             log.warning("reminder loop: %s", e)
         await asyncio.sleep(20)
@@ -902,6 +994,42 @@ def store_file(name, mime, data):
     idx.append({"name": name, "mime": mime or "application/octet-stream", "size": len(data), "key": key})
     files_set(idx[-15:])
     return name
+
+BACKUP_KEYS = ("memory:facts", "memory:log", "style:samples", "files", "tasks", "reminders",
+               "watches", "brief", "digest:last", "owner")
+
+
+async def make_backup(chat_id):
+    data = {}
+    for k in BACKUP_KEYS:
+        v = kv_get(k)
+        if v is not None:
+            data[k] = v
+    for k in ("hist:%d" % chat_id, "voice:%d" % chat_id, "mode:%d" % chat_id):
+        v = kv_get(k)
+        if v is not None:
+            data[k] = v
+    payload = json.dumps({"v": 1, "ts": time.time(), "data": data}, ensure_ascii=False).encode("utf-8")
+    name = "mora-backup-%s.json" % time.strftime("%Y-%m-%d")
+    res = await tg_upload("sendDocument", {"document": (name, payload, "application/json")},
+                          {"chat_id": str(chat_id),
+                           "caption": "نسخة من ذاكرة مورا (%d كيلو). احتفظ بالملف، وترجّعه بـ /restore كرد عليه." % (len(payload) // 1024 + 1)})
+    return bool(res.get("ok")), len(payload)
+
+
+async def restore_backup(chat_id, doc):
+    raw = await tg_download(doc["file_id"])
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    data = obj.get("data") or {}
+    for k, v in data.items():
+        kv_set(k, v)
+    return len(data)
+
 
 async def send_stored_file(chat_id, name):
     idx = files_get()
@@ -1148,6 +1276,8 @@ HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاج�
 • PDF أو ملف: بقراه وألخصه
 • /search كلمة: بحث في الويب
 • /remind 10m حاجة: أفكرك بعد شوية
+• /remind daily 8:00 حاجة أو /remind weekly الأحد 20:00 حاجة: تذكير متكرر (/reminders تشوف، /remind del رقم تمسح)
+• /backup: نسخة احتياطية من ذاكرتك، و /restore كرد على الملف يرجّعها
 • /tasks و /task مهمة: قايمة مهامك (ضيف مهمة ... برضه بتشتغل)
 • /brief 8: بريف يومي بالأخبار ومهامك الساعة 8 الصبح
 • /image وصف: أعمل صورة من وصفك
@@ -1193,6 +1323,11 @@ async def handle_command(chat_id, uid, text):
             cur = "حر (بدون قيود)" if uncensored_mode(chat_id) else "عادي (Gemini)"
             await send_text(chat_id, f"الموديل الحالي: {cur}\nتبدل بـ: /mode حر أو /mode عادي")
         return True
+    if cmd == "/backup":
+        ok, size = await make_backup(chat_id)
+        if not ok:
+            await send_text(chat_id, "مقدرتش أعمل النسخة، جرب تاني.")
+        return True
     if cmd == "/data":
         m, lg, st, fl = mem_get(), log_get(), style_get(), files_get()
         lines = [f"• الذاكرة (حقايق عنك): {len(m)}",
@@ -1206,7 +1341,21 @@ async def handle_command(chat_id, uid, text):
         await send_text(chat_id, "\n".join(lines))
         return True
     if cmd == "/del":
-        what = arg.lower()
+        what = arg.lower().split()[0] if arg.strip() else ""
+        if arg.lower().startswith("file "):
+            want = arg[5:].strip().lower()
+            idx = files_get()
+            hit = next((f for f in idx if want and want in (f.get("name") or "").lower()), None)
+            if not hit:
+                await send_text(chat_id, "مش لاقي الملف ده. /files تشوف القايمة.")
+                return True
+            kv_del(hit.get("key"))
+            files_set([f for f in idx if f.get("key") != hit.get("key")])
+            await send_text(chat_id, "مسحت الملف: " + (hit.get("name") or ""))
+            return True
+        if what == "all" and not ("تأكيد" in arg or "confirm" in arg.lower()):
+            await send_text(chat_id, "ده هيمسح الذاكرة والسجل والأسلوب والملفات والمحادثة، ويسيب المهام والتذكيرات.\nلو متأكد اكتب: /del all تأكيد")
+            return True
         targets = {"log": ("سجل الرسايل", [LOG_KEY], []),
                    "style": ("نماذج أسلوبك", [STYLE_KEY], []),
                    "memory": ("الذاكرة", [MEM_KEY], []),
@@ -1241,6 +1390,63 @@ async def handle_command(chat_id, uid, text):
             await send_text(chat_id, f"وضع المكالمة {cur}. اكتب /voice on أو /voice off")
         return True
     return False
+
+
+async def deliver(chat_id, msg, txt, ph=None):
+    vmode = voice_mode(chat_id) or bool(msg.get("voice") or msg.get("audio"))
+    structured = looks_structured(txt)
+    voice_sent = False
+    if vmode:
+        if structured:
+            if ph:
+                await edit_text(chat_id, ph, txt); ph = None
+            else:
+                await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+            voice_sent = await send_voice(chat_id, speakable(txt), reply_to=msg.get("message_id"))
+        else:
+            voice_sent = await send_voice(chat_id, speakable(txt), reply_to=msg.get("message_id"))
+            if voice_sent:
+                if ph:
+                    await tg("deleteMessage", chat_id=chat_id, message_id=ph); ph = None
+            else:
+                if ph:
+                    await edit_text(chat_id, ph, txt); ph = None
+                else:
+                    await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+    else:
+        if ph:
+            await edit_text(chat_id, ph, txt); ph = None
+        else:
+            await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+    return voice_sent, vmode
+
+
+async def horde_answer(chat_id, msg, flat, parts, ph, fwd, hist_text):
+    """Answers in the background so he can keep chatting while the free model works."""
+    try:
+        txt, herr = await horde_chat(flat)
+        if txt:
+            kv_set(f"lastprov:{chat_id}", "horde")
+            log.info("horde ok chars=%d", len(txt))
+        else:
+            log.warning("horde failed (%s) -> gemini", herr)
+            txt, err = await think(chat_id, parts, has_media=False, skip_horde=True)
+        bump_usage()
+        if not txt:
+            await edit_text(chat_id, ph, "معلش، مقدرتش أرد دلوقتي. جرب تاني بعد لحظة.")
+            return
+        history_push(chat_id, "user", hist_text)
+        history_push(chat_id, "assistant", txt)
+        voice_sent, vmode = await deliver(chat_id, msg, txt, ph=ph)
+        if fwd:
+            await send_text(chat_id, "ملاحظة: الرسالة دي محوّلة من حد تاني، فمش حفظتها في ذاكرتك ولا في نماذج أسلوبك.")
+        log.info("horde reply done voice_mode=%s voice_sent=%s chars=%d", vmode, voice_sent, len(txt))
+    except Exception as e:
+        log.warning("horde task failed: %s", e)
+        try:
+            await edit_text(chat_id, ph, "حصلت مشكلة مؤقتة، جرب تاني.")
+        except Exception:
+            pass
 
 
 async def handle_update(update):
@@ -1458,17 +1664,68 @@ async def handle_update(update):
                 return
             await send_text(chat_id, f"البريف اليومي على الساعة {cfg.get('hour')}:{int(cfg.get('minute',0) or 0):02d} بتوقيت القاهرة. غيّرها بـ /brief 7:30 أو اقفله بـ /brief off.")
             return
+        if text.startswith("/reminders"):
+            lst = sorted(reminders_get(), key=lambda r: float(r.get("at", 0)))
+            if not lst:
+                await send_text(chat_id, "مفيش تذكيرات. اعمل واحد: /remind 10m اشرب ميه أو /remind daily 8:00 رياضة")
+                return
+            lines = ["%d. %s" % (i, rem_label(r)) for i, r in enumerate(lst, 1)]
+            await send_text(chat_id, "⏰ تذكيراتك:\n" + "\n".join(lines) + "\n\nتمسح واحد بـ: /remind del رقم")
+            return
         if text.startswith("/remind"):
             arg = text.partition(" ")[2].strip()
+            low = arg.lower()
+            lst = reminders_get()
+            m_del = re.match(r"^(?:del|delete|امسح|شيل)\s+(\d+)$", low)
+            if m_del:
+                i = int(m_del.group(1)) - 1
+                ordered = sorted(lst, key=lambda r: float(r.get("at", 0)))
+                if 0 <= i < len(ordered):
+                    gone = ordered[i]
+                    lst = [r for r in lst if r is not gone]
+                    reminders_set(lst)
+                    await send_text(chat_id, "مسحت التذكير: " + gone.get("text", ""))
+                else:
+                    await send_text(chat_id, "مفيش تذكير بالرقم ده. /reminders تشوف الأرقام.")
+                return
+            m_wk = re.match(r"^(?:weekly|أسبوعي|اسبوعي|كل أسبوع)\s+(\S+)\s+(\d{1,2}):(\d{2})\s+(.+)$", arg, re.I)
+            if m_wk:
+                dow = DOW_AR.get(m_wk.group(1).lower().strip(":"))
+                if dow is None:
+                    await send_text(chat_id, "اكتب اليوم زي: الأحد أو الاتنين. مثال: /remind weekly الأحد 20:00 اتصال بأهلي")
+                    return
+                h, mi, what = int(m_wk.group(2)), int(m_wk.group(3)), m_wk.group(4).strip()
+                lst.append({"at": next_ts(h, mi, dow), "every": "weekly", "dow": dow, "h": h, "m": mi, "text": what})
+                reminders_set(lst)
+                await send_text(chat_id, "تمام، هفكرك كل %s الساعة %02d:%02d: %s" % (DOW_NAME[dow], h, mi, what))
+                return
+            m_dy = re.match(r"^(?:daily|يومي|يوميا|كل يوم)\s+(\d{1,2}):(\d{2})\s+(.+)$", arg, re.I)
+            if m_dy:
+                h, mi, what = int(m_dy.group(1)), int(m_dy.group(2)), m_dy.group(3).strip()
+                lst.append({"at": next_ts(h, mi), "every": "daily", "h": h, "m": mi, "text": what})
+                reminders_set(lst)
+                await send_text(chat_id, "تمام، هفكرك كل يوم الساعة %02d:%02d: %s" % (h, mi, what))
+                return
             w, _, what = arg.partition(" ")
             secs = parse_when(w)
             if not secs or not what.strip():
-                await send_text(chat_id, "اكتب: /remind 10m اشرب ميه — أو قولي: فكرني بعد 10 دقايق أشرب ميه")
+                await send_text(chat_id, "اكتب: /remind 10m اشرب ميه\nأو متكرر: /remind daily 8:00 رياضة\nأو: /remind weekly الأحد 20:00 اتصال بأهلي\nوللمسح: /remind del رقم")
                 return
-            lst = reminders_get()
             lst.append({"at": time.time() + secs, "text": what.strip()})
             reminders_set(lst)
             await send_text(chat_id, f"تمام، هفكرك بعد {human_delay(secs)}.")
+            return
+        if text.startswith("/restore"):
+            rep = msg.get("reply_to_message") or {}
+            doc = rep.get("document")
+            if not doc:
+                await send_text(chat_id, "اعمل reply على ملف النسخة الاحتياطية واكتب /restore")
+                return
+            n = await restore_backup(chat_id, doc)
+            if n is None:
+                await send_text(chat_id, "مقدرتش أقرا الملف ده.")
+            else:
+                await send_text(chat_id, "رجّعت %d مجموعة بيانات. جرب /data تشوف." % n)
             return
         if await handle_command(chat_id, uid, text):
             return
@@ -1676,17 +1933,21 @@ async def handle_update(update):
     if (voice_mode(chat_id) or was_voice) and not any("رتّب اللي قاله" in (p.get("text") or "") for p in parts):
         parts.append({"text": SPOKEN_HINT})
 
-    _act = "record_voice" if (voice_mode(chat_id) or was_voice) else "typing"
-    await tg("sendChatAction", chat_id=chat_id, action=_act)
-    ph = None
     if uncensored_mode(chat_id) and not has_media:
         ph = await send_text_id(chat_id, "⏳ لحظة، الموديل الحر بياخد وقت أحيانًا (لحد دقيقة).")
+        flat = "\n\n".join(p.get("text", "") for p in parts if p.get("text"))
+        asyncio.create_task(horde_answer(chat_id, msg, flat, parts, ph, fwd, text or note or "[ميديا]"))
+        return
+    ph = None
+    _act = "record_voice" if (voice_mode(chat_id) or was_voice) else "typing"
+    await tg("sendChatAction", chat_id=chat_id, action=_act)
     txt, err = await think(chat_id, parts, has_media=has_media)
     bump_usage()
 
     if not txt:
+        log.warning("reply failed: %s", err)
         msg_err = ("خلصت حصة الموديل المجاني النهاردة. جرب تاني بعد نص الليل بتوقيت كاليفورنيا، أو استعمل /search بكرة."
-                   if err == "quota" else f"حصلت مشكلة: {err}")
+                   if err == "quota" else "حصلت مشكلة مؤقتة، جرب تاني بعد لحظة.")
         if ph:
             await edit_text(chat_id, ph, msg_err)
         else:
@@ -1695,31 +1956,7 @@ async def handle_update(update):
 
     history_push(chat_id, "user", text or note or "[ميديا]")
     history_push(chat_id, "assistant", txt)
-    vmode = voice_mode(chat_id) or was_voice
-    structured = looks_structured(txt)
-    voice_sent = False
-    if vmode:
-        if structured:
-            if ph:
-                await edit_text(chat_id, ph, txt); ph = None
-            else:
-                await send_text(chat_id, txt, reply_to=msg.get("message_id"))
-            voice_sent = await send_voice(chat_id, speakable(txt), reply_to=msg.get("message_id"))
-        else:
-            voice_sent = await send_voice(chat_id, speakable(txt), reply_to=msg.get("message_id"))
-            if voice_sent:
-                if ph:
-                    await tg("deleteMessage", chat_id=chat_id, message_id=ph); ph = None
-            else:
-                if ph:
-                    await edit_text(chat_id, ph, txt); ph = None
-                else:
-                    await send_text(chat_id, txt, reply_to=msg.get("message_id"))
-    else:
-        if ph:
-            await edit_text(chat_id, ph, txt); ph = None
-        else:
-            await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+    voice_sent, vmode = await deliver(chat_id, msg, txt, ph=ph)
     if fwd:
         await send_text(chat_id, "ملاحظة: الرسالة دي محوّلة من حد تاني، فمش حفظتها في ذاكرتك ولا في نماذج أسلوبك.")
     log.info("reply done voice_mode=%s voice_sent=%s chars=%d secs=%.2f fwd=%s",
@@ -1781,6 +2018,11 @@ async def on_start():
     asyncio.create_task(reminder_loop())
     asyncio.create_task(brief_loop())
     asyncio.create_task(watch_loop())
+    try:
+        r = await tg("setMyCommands", commands=[{"command": c, "description": d} for c, d in BOT_COMMANDS])
+        log.info("setMyCommands -> %s", r.get("ok"))
+    except Exception as e:
+        log.warning("setMyCommands failed: %s", e)
     if MODE == "polling":
         asyncio.create_task(poll_loop())
     elif WEBHOOK_URL:
