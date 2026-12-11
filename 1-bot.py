@@ -32,6 +32,7 @@ VOICE_NAME = os.environ.get("VOICE", "ar-EG-ShakirNeural")
 MAX_HISTORY = 12
 REDIS_URL = os.environ.get("REDIS_URL", "").strip()
 TZ_NAME = os.environ.get("TZ_NAME", "Africa/Cairo").strip()
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
 SYSTEM = (
     "انت «مورا»، مساعد شخصي خاص بصاحبه، مصري. "
@@ -645,6 +646,37 @@ async def brief_loop():
 
 # ---------------- images, style, files ----------------
 
+def _hf_image_sync(prompt):
+    from gradio_client import Client
+    c = Client("black-forest-labs/FLUX.1-schnell", token=HF_TOKEN, verbose=False)
+    r = c.predict(prompt=prompt, seed=0, randomize_seed=True,
+                  width=1024, height=1024, num_inference_steps=4, api_name="/infer")
+    path = r[0] if isinstance(r, (list, tuple)) else r
+    if isinstance(path, dict):
+        path = path.get("path")
+    with open(path, "rb") as f:
+        return f.read()
+
+async def hf_image(prompt):
+    """Free image generation through a public FLUX space on his free HF account."""
+    if not HF_TOKEN:
+        return None
+    try:
+        data = await asyncio.wait_for(asyncio.to_thread(_hf_image_sync, prompt), timeout=100)
+        if not data:
+            return None
+        tmp = tempfile.mkdtemp()
+        src, dst = os.path.join(tmp, "in.img"), os.path.join(tmp, "out.jpg")
+        with open(src, "wb") as f:
+            f.write(data)
+        subprocess.run(["ffmpeg", "-y", "-i", src, "-frames:v", "1", "-q:v", "3", dst],
+                       check=True, capture_output=True, timeout=60)
+        with open(dst, "rb") as f:
+            return f.read(), "image/jpeg"
+    except Exception as e:
+        log.warning("hf image failed: %s", e)
+        return None
+
 async def gemini_image(prompt):
     """Free image generation through Gemini's image model (his own free key)."""
     if not GEMINI_KEY:
@@ -688,7 +720,9 @@ async def send_photo(chat_id, data, mime="image/png", caption=None):
 
 async def make_image(chat_id, prompt):
     await tg("sendChatAction", chat_id=chat_id, action="upload_photo")
-    got = await gemini_image(prompt)
+    got = await hf_image(prompt)
+    if not got:
+        got = await gemini_image(prompt)
     if not got:
         got = await pollinations_image(prompt)
     if not got:
