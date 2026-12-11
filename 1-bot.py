@@ -163,6 +163,16 @@ async def send_text(chat_id, text, reply_to=None):
 
 # ---------------- models ----------------
 
+async def send_text_id(chat_id, text):
+    res = await tg("sendMessage", chat_id=chat_id, text=text or "(فاضي)", disable_web_page_preview=True)
+    return (res.get("result") or {}).get("message_id")
+
+
+async def edit_text(chat_id, message_id, text):
+    return await tg("editMessageText", chat_id=chat_id, message_id=message_id,
+                    text=(text or "(فاضي)")[:4000], disable_web_page_preview=True)
+
+
 async def gemini_generate(parts, model=MODEL_MAIN, use_search=True, timeout=180):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     headers = {"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}
@@ -1668,14 +1678,19 @@ async def handle_update(update):
 
     _act = "record_voice" if (voice_mode(chat_id) or was_voice) else "typing"
     await tg("sendChatAction", chat_id=chat_id, action=_act)
+    ph = None
+    if uncensored_mode(chat_id) and not has_media:
+        ph = await send_text_id(chat_id, "⏳ لحظة، الموديل الحر بياخد وقت أحيانًا (لحد دقيقة).")
     txt, err = await think(chat_id, parts, has_media=has_media)
     bump_usage()
 
     if not txt:
-        if err == "quota":
-            await send_text(chat_id, "خلصت حصة الموديل المجاني النهاردة. جرب تاني بعد نص الليل بتوقيت كاليفورنيا، أو استعمل /search بكرة.")
+        msg_err = ("خلصت حصة الموديل المجاني النهاردة. جرب تاني بعد نص الليل بتوقيت كاليفورنيا، أو استعمل /search بكرة."
+                   if err == "quota" else f"حصلت مشكلة: {err}")
+        if ph:
+            await edit_text(chat_id, ph, msg_err)
         else:
-            await send_text(chat_id, f"حصلت مشكلة: {err}")
+            await send_text(chat_id, msg_err)
         return
 
     history_push(chat_id, "user", text or note or "[ميديا]")
@@ -1685,14 +1700,26 @@ async def handle_update(update):
     voice_sent = False
     if vmode:
         if structured:
-            await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+            if ph:
+                await edit_text(chat_id, ph, txt); ph = None
+            else:
+                await send_text(chat_id, txt, reply_to=msg.get("message_id"))
             voice_sent = await send_voice(chat_id, speakable(txt), reply_to=msg.get("message_id"))
         else:
             voice_sent = await send_voice(chat_id, speakable(txt), reply_to=msg.get("message_id"))
-            if not voice_sent:
-                await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+            if voice_sent:
+                if ph:
+                    await tg("deleteMessage", chat_id=chat_id, message_id=ph); ph = None
+            else:
+                if ph:
+                    await edit_text(chat_id, ph, txt); ph = None
+                else:
+                    await send_text(chat_id, txt, reply_to=msg.get("message_id"))
     else:
-        await send_text(chat_id, txt, reply_to=msg.get("message_id"))
+        if ph:
+            await edit_text(chat_id, ph, txt); ph = None
+        else:
+            await send_text(chat_id, txt, reply_to=msg.get("message_id"))
     if fwd:
         await send_text(chat_id, "ملاحظة: الرسالة دي محوّلة من حد تاني، فمش حفظتها في ذاكرتك ولا في نماذج أسلوبك.")
     log.info("reply done voice_mode=%s voice_sent=%s chars=%d secs=%.2f fwd=%s",
