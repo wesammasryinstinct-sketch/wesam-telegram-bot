@@ -929,6 +929,99 @@ async def deep_summarize(text, title=""):
 def digest_set(title, digest, parts_count):
     kv_set(DIGEST_KEY, json.dumps({"title": title or "", "digest": digest or "", "parts": parts_count, "ts": time.time()}, ensure_ascii=False))
 
+# ---------------- long tasks + smart alerts ----------------
+
+async def make_plan(title):
+    txt, _e = await gemini_generate(
+        [{"text": "اعمل خطة عملية قصيرة (٣ لـ ٦ خطوات) لتنفيذ المهمة دي. كل خطوة في سطر لوحدها، "
+                  "بالمصري، من غير مقدمات ولا ترقيم زيادة: " + title}],
+        use_search=False, timeout=90)
+    steps = []
+    for line in (txt or "").split("\n"):
+        line = re.sub(r"^[\-\*\u2022\d\.\)\s]+", "", line).strip()
+        if len(line) > 3:
+            steps.append(line[:160])
+    return steps[:6]
+
+def find_task(want, lst):
+    want = (want or "").strip()
+    if want.isdigit() and 0 < int(want) <= len(lst):
+        return int(want) - 1
+    for i, t in enumerate(lst):
+        if want and want in t.get("text", ""):
+            return i
+    return None
+
+WATCH_KEY = "watches"
+WATCH_MAX = 5
+
+def watches_get():
+    try:
+        return json.loads(kv_get(WATCH_KEY, "[]"))
+    except Exception:
+        return []
+
+def watches_set(lst):
+    kv_set(WATCH_KEY, json.dumps(lst[:WATCH_MAX], ensure_ascii=False))
+
+def watch_interval(text):
+    t = (text or "")
+    if "نص ساعة" in t or "نص ساعه" in t or "٣٠ دقيقة" in t or "30 دقيقة" in t:
+        return 30
+    if "كل ساعة" in t or "كل ساعه" in t or "ساعة" in t:
+        return 60
+    if "كل يوم" in t or "يومياً" in t or "يوميا" in t:
+        return 720
+    return 180
+
+async def watch_loop():
+    while True:
+        try:
+            lst = watches_get()
+            now = time.time()
+            changed = False
+            for w in lst:
+                if now - float(w.get("last", 0)) < int(w.get("interval", 180)) * 60:
+                    continue
+                w["last"] = now
+                changed = True
+                try:
+                    res = await tavily_search(w.get("query", ""), limit=6)
+                except Exception:
+                    res = []
+                seen = set(w.get("seen", []))
+                fresh = [r for r in res if r and r[0] and r[0] not in seen]
+                w["seen"] = list(seen | {r[0] for r in res if r and r[0]})[-60:]
+                if fresh:
+                    oid = owner_id()
+                    if oid:
+                        lines = []
+                        for r in fresh[:3]:
+                            lines.append("• " + (r[1] or "")[:140] + "\n" + r[0])
+                        await send_text(int(oid), "🔔 " + (w.get("label") or w.get("query", "")) + ":\n" + "\n".join(lines))
+            if changed:
+                watches_set(lst)
+        except Exception as e:
+            log.warning("watch loop: %s", e)
+        await asyncio.sleep(300)
+
+async def add_watch(chat_id, query, label):
+    lst = watches_get()
+    if len(lst) >= WATCH_MAX:
+        await send_text(chat_id, f"عندك {WATCH_MAX} تنبيهات بالكتير. اقفل واحد بـ /unwatch")
+        return
+    if any((w.get("query") or "").strip() == query.strip() for w in lst):
+        await send_text(chat_id, "التنبيه ده شغال أصلاً.")
+        return
+    try:
+        seed = await tavily_search(query, limit=6)
+    except Exception:
+        seed = []
+    lst.append({"query": query, "label": label or query, "interval": watch_interval(query),
+                "last": time.time(), "seen": [r[0] for r in seed if r and r[0]]})
+    watches_set(lst)
+    await send_text(chat_id, f"تمام، هراقب: {label or query}\nهبص كل {watch_interval(query)} دقيقة، وهبعتلك بس لما يظهر حاجة جديدة.")
+
 # ---------------- handlers ----------------
 
 HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاجة:
@@ -942,7 +1035,7 @@ HELP = """أنا مورا، مساعدك الشخصي. ابعتلي أي حاج�
 • /tasks و /task مهمة: قايمة مهامك (ضيف مهمة ... برضه بتشتغل)
 • /brief 8: بريف يومي بالأخبار ومهامك الساعة 8 الصبح
 • /image وصف: أعمل صورة من وصفك
-• /files: الملفات اللي خزنتها (هات ملف الاسم يبعتهالك)\n• /memory: اللي فاكره عنك (و"افتكر إن ..." تحفظ حاجة)\n• /forget رقم: تمسح حاجة من الذاكرة
+• /files: الملفات اللي خزنتها (هات ملف الاسم يبعتهالك)\n• /plan مهمة: خطة بخطوات (و/progress و"خلصت خطوة 1")\n• بلغني لو حصل كذا: تنبيه بيراقب لوحده (/watches)\n• /memory: اللي فاكره عنك (و"افتكر إن ..." تحفظ حاجة)\n• /forget رقم: تمسح حاجة من الذاكرة
 • بأسلوبي: أكتب زي ما بتكتب انت
 • /voice on أو off: الرد الصوتي
 • /clear: نبدأ من جديد
@@ -1026,6 +1119,84 @@ async def handle_update(update):
             txt = await web_answer(q)
             bump_usage()
             await send_text(chat_id, txt or "مش عارف أبحث دلوقتي، جرب تاني.")
+            return
+        if text.startswith("/plan"):
+            title = text.partition(" ")[2].strip()
+            if not title:
+                await send_text(chat_id, "اكتب: /plan اسم المهمة")
+                return
+            steps = await make_plan(title)
+            if not steps:
+                await send_text(chat_id, "مقدرتش أعمل خطة دلوقتي، جرب تاني.")
+                return
+            lst = tasks_get()
+            lst.append({"text": title, "done": False, "created": time.time(), "steps": steps, "step_done": 0})
+            tasks_set(lst)
+            body = "\n".join(f"{i}. {x}" for i, x in enumerate(steps, 1))
+            await send_text(chat_id, f"خطة «{title}»:\n{body}\n\nقولي (خلصت خطوة 1) وأنا أعلّمها، أو /progress تشوف كل مهامك.")
+            return
+        if text.startswith("/progress"):
+            lst = [t for t in tasks_get() if t.get("steps")]
+            if not lst:
+                await send_text(chat_id, "مفيش مهام طويلة بخطوات. اعمل واحدة بـ /plan اسم المهمة")
+                return
+            out = []
+            for t in lst:
+                steps = t.get("steps") or []
+                dn = int(t.get("step_done", 0))
+                out.append(f"• {t.get('text')}: {dn}/{len(steps)}")
+                if dn < len(steps):
+                    out.append("   الجاي: " + steps[dn])
+            await send_text(chat_id, "\n".join(out))
+            return
+        if text.startswith("/step"):
+            arg = text.partition(" ")[2].strip()
+            lst = tasks_get()
+            idx = find_task(arg, lst) if arg else None
+            if idx is None:
+                idx = next((i for i, t in enumerate(lst) if t.get("steps") and int(t.get("step_done", 0)) < len(t["steps"])), None)
+            if idx is None:
+                await send_text(chat_id, "مش لاقي مهمة بخطوات. /progress")
+                return
+            t = lst[idx]
+            steps = t.get("steps") or []
+            t["step_done"] = min(int(t.get("step_done", 0)) + 1, len(steps))
+            if t["step_done"] >= len(steps):
+                t["done"] = True
+            tasks_set(lst)
+            left = len(steps) - t["step_done"]
+            if left > 0:
+                await send_text(chat_id, f"تمام. فاضل {left}. الجاي: {steps[t['step_done']]}")
+            else:
+                await send_text(chat_id, "خلصت الخطة كلها ✅")
+            return
+        if text.startswith("/watches"):
+            lst = watches_get()
+            if not lst:
+                await send_text(chat_id, "مفيش تنبيهات. قولي: بلغني لو حصل كذا")
+            else:
+                out = [f"{i}. {w.get('label') or w.get('query')} (كل {w.get('interval',180)} دقيقة)" for i, w in enumerate(lst, 1)]
+                await send_text(chat_id, "التنبيهات الشغالة:\n" + "\n".join(out) + "\n\nتلغي واحد بـ /unwatch رقمه")
+            return
+        if text.startswith("/unwatch"):
+            arg = text.partition(" ")[2].strip()
+            lst = watches_get()
+            try:
+                i = int(arg) - 1
+                assert 0 <= i < len(lst)
+            except Exception:
+                await send_text(chat_id, "اكتب رقم التنبيه من /watches")
+                return
+            gone = lst.pop(i)
+            watches_set(lst)
+            await send_text(chat_id, "قفلت التنبيه: " + (gone.get("label") or ""))
+            return
+        if text.startswith("/watch"):
+            q = text.partition(" ")[2].strip()
+            if not q:
+                await send_text(chat_id, "اكتب: /watch حاجة أراقبها — أو قولي: بلغني لو حصل كذا")
+                return
+            await add_watch(chat_id, q, q)
             return
         if text.startswith("/memory"):
             lst = mem_get()
@@ -1131,6 +1302,31 @@ async def handle_update(update):
         await send_text(chat_id, "مش فاهم الأمر ده. /help")
         return
 
+    m_watch = re.match(r"^(?:بلغني|بلّغني|خبرني|راقب|راقبلي|تابع)\s+(?:لو|لما|إذا|اذا)?\s*(.+)$", text)
+    if m_watch and len(m_watch.group(1).strip()) > 4:
+        q = m_watch.group(1).strip()
+        await add_watch(chat_id, q, q)
+        return
+    m_step = re.match(r"^(?:خلصت|خلّصت)\s+خطوة\s*(\d+)?", text)
+    if m_step:
+        lst = tasks_get()
+        idx = None
+        if m_step.group(1):
+            idx = find_task(m_step.group(1), lst)
+        if idx is None:
+            idx = next((i for i, t in enumerate(lst) if t.get("steps") and int(t.get("step_done", 0)) < len(t["steps"])), None)
+        if idx is None:
+            await send_text(chat_id, "مش لاقي مهمة بخطوات. /progress")
+            return
+        t = lst[idx]
+        steps = t.get("steps") or []
+        t["step_done"] = min(int(t.get("step_done", 0)) + 1, len(steps))
+        if t["step_done"] >= len(steps):
+            t["done"] = True
+        tasks_set(lst)
+        left = len(steps) - t["step_done"]
+        await send_text(chat_id, (f"تمام. فاضل {left}. الجاي: {steps[t['step_done']]}" if left > 0 else "خلصت الخطة كلها ✅"))
+        return
     m_img = re.match(r"^(?:ارسم|إرسم|اعمل|إعمل|ولد|ولّد)\s+(?:لي|لى)?\s*(?:صورة|صوره)\s*(?:عن|ل|من)?\s*(.+)$", text)
     if m_img:
         await make_image(chat_id, m_img.group(1).strip())
@@ -1375,6 +1571,7 @@ async def on_start():
         return
     asyncio.create_task(reminder_loop())
     asyncio.create_task(brief_loop())
+    asyncio.create_task(watch_loop())
     if MODE == "polling":
         asyncio.create_task(poll_loop())
     elif WEBHOOK_URL:
