@@ -1625,8 +1625,9 @@ async def handle_update(update):
             else:
                 await send_text(chat_id, tasks_text(tasks_get()))
             return
-        if text.startswith("/done") or (text.startswith("/del") and text.partition(" ")[2].strip().lower()
-                                        not in ("log", "style", "files", "memory", "history", "all")):
+        _darg = text.partition(" ")[2].strip().lower().split()
+        if text.startswith("/done") or (text.startswith("/del") and (
+                not _darg or _darg[0] not in ("log", "style", "files", "memory", "history", "all", "file"))):
             arg = text.partition(" ")[2].strip()
             lst = tasks_get()
             try:
