@@ -362,17 +362,27 @@ async def gemini_tts(text, voice=None):
             "generationConfig": {"responseModalities": ["AUDIO"],
                                  "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}}
     try:
-        async with httpx.AsyncClient(timeout=90) as c:
-            r = await c.post(url, headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}, json=body)
-        if r.status_code != 200:
-            log.warning("gemini tts http %s %s", r.status_code, r.text[:150])
-            return None
-        pcm = None
-        for part in (r.json().get("candidates") or [{}])[0].get("content", {}).get("parts", []):
-            inline = part.get("inlineData") or part.get("inline_data")
-            if inline and inline.get("data"):
-                pcm = base64.b64decode(inline["data"])
-                break
+        for attempt in range(2):
+            b = dict(body)
+            if attempt:
+                b = {"contents": [{"parts": [{"text": (text.strip() + " .")[:1200]}]}],
+                     "generationConfig": body["generationConfig"]}
+            async with httpx.AsyncClient(timeout=90) as c:
+                r = await c.post(url, headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}, json=b)
+            if r.status_code != 200:
+                log.warning("gemini tts http %s %s", r.status_code, r.text[:150])
+                continue
+            pcm = None
+            cand = (r.json().get("candidates") or [{}])[0]
+            for part in cand.get("content", {}).get("parts", []):
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    pcm = base64.b64decode(inline["data"])
+                    break
+            if not pcm:
+                log.warning("gemini tts no audio attempt %s finish=%s", attempt + 1, cand.get("finishReason"))
+                continue
+            break
         if not pcm:
             return None
         tmp = tempfile.mkdtemp()
@@ -400,8 +410,8 @@ async def tts_ogg(text, voice=VOICE_NAME):
     ogg = os.path.join(tmp, "out.ogg")
     import edge_tts
     clean = text[:1200]
-    for attempt in range(4):
-        v = voice if attempt < 3 else ("ar-EG-SalmaNeural" if voice != "ar-EG-SalmaNeural" else "ar-EG-ShakirNeural")
+    for attempt in range(2):
+        v = voice if attempt == 0 else ("ar-EG-SalmaNeural" if voice != "ar-EG-SalmaNeural" else "ar-EG-ShakirNeural")
         try:
             await edge_tts.Communicate(clean, v).save(mp3)
             subprocess.run(["ffmpeg", "-y", "-i", mp3, "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", ogg],
@@ -410,7 +420,7 @@ async def tts_ogg(text, voice=VOICE_NAME):
                 return f.read()
         except Exception as e:
             log.warning("tts attempt %s failed: %s", attempt + 1, e)
-            await asyncio.sleep(1.5 * (attempt + 1))
+            await asyncio.sleep(1.0)
     return None
 
 
@@ -431,9 +441,9 @@ def voice_mode(chat_id):
     return kv_get(f"voice:{chat_id}", "1") == "1"
 
 
-SPOKEN_HINT = ("(الرد ده هيطلع صوت في تليجرام، فاتكلم زي مكالمة: جملة أو جملتين قصار بالعامية المصرية، "
-               "ابدأ بالرد على طول، من غير قوايم ولا ماركداون ولا رموز ولا إيموجي ولا مقدمات. "
-               "لو الموضوع محتاج تفاصيل كتير، قول أهم حاجة واسأله لو عايز الباقي.)")
+SPOKEN_HINT = ("(الرد ده هيطلع صوت في تليجرام، فاتكلم زي مكالمة: جملة قصيرة كاملة بالعامية المصرية، "
+               "مش كلمة واحدة لوحدها، وجملتين بالكتير. ابدأ بالرد على طول، من غير قوايم ولا ماركداون "
+               "ولا رموز ولا إيموجي ولا مقدمات. لو الموضوع محتاج تفاصيل كتير، قول أهم حاجة واسأله لو عايز الباقي.)")
 
 
 def speakable(txt, limit=600):
@@ -1548,7 +1558,8 @@ async def handle_update(update):
     if (voice_mode(chat_id) or was_voice) and not any("رتّب اللي قاله" in (p.get("text") or "") for p in parts):
         parts.append({"text": SPOKEN_HINT})
 
-    await tg("sendChatAction", chat_id=chat_id, action="typing")
+    _act = "record_voice" if (voice_mode(chat_id) or was_voice) else "typing"
+    await tg("sendChatAction", chat_id=chat_id, action=_act)
     txt, err = await think(chat_id, parts, has_media=has_media)
     bump_usage()
 
